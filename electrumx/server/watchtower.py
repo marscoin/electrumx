@@ -31,6 +31,15 @@ confirmed" is only believed when no answering service still reports the
 lockbox unspent. A spend we cannot make sense of only delays refunds
 for a bounded time.
 
+A watch is identified by the hash of its whole package, so registering a
+different package for someone else's swap first cannot block theirs. At
+registration both contracts are checked against their funding outputs:
+the MARS one through our node, the Bitcoin one through Esplora (whose
+reply must hash to the funding txid). By default (WATCHTOWER_STRICT_FUNDING=1)
+a package is refused unless both funding outputs are seen and match;
+with WATCHTOWER_STRICT_FUNDING=0 an unseen output is allowed, but one
+that is seen and differs is still refused.
+
 Watches are stored in SQLite and survive a restart. This module has no
 network code of its own beyond the small Esplora client; the daemon and
 clock are passed in, so everything can be tested without a server.
@@ -303,8 +312,11 @@ def p2wsh_script(witness_script):
     return b'\x00\x20' + sha256(witness_script)
 
 
-def watch_id_for(btc_txid, btc_vout, payment_hash160):
-    text = f'{btc_txid}:{btc_vout}:{payment_hash160}'
+def watch_id_for(package):
+    '''A watch's id: the hash of its whole canonical package. Ids are not
+    guessable from public swap data, and a different package for the same
+    funding output gets its own watch instead of blocking the real one.'''
+    text = json.dumps(package, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(text.encode('ascii')).hexdigest()
 
 
@@ -460,7 +472,7 @@ def validate_package(package):
         'mars': dict(mars, htlc_script=mars['htlc_script'].hex(), claim_tx=claim.raw.hex()),
     }
     return {
-        'watch_id': watch_id_for(btc['funding_txid'], btc['funding_vout'], h160.hex()),
+        'watch_id': watch_id_for(canonical),
         'package': canonical,
         'refund_txids': refund_txids,
         'claim_txid': claim.txid,
@@ -617,7 +629,7 @@ class Watchtower:
                  max_registrations_per_day=12, max_active=2000, interval=60,
                  escalate_blocks=6, grace_hours=48, keep_days=7, max_days=14,
                  claim_confirmations=3, foreign_hold_seconds=1800,
-                 strict_funding=False, daemon_timeout=30, register_timeout=8, logger=None):
+                 strict_funding=True, daemon_timeout=30, register_timeout=8, logger=None):
         self.store = WatchStore(db_path)
         self.http = http if http is not None else EsploraHTTP()
         self.broadcast_mars = broadcast_mars
@@ -655,7 +667,7 @@ class Watchtower:
             max_registrations_per_day=_env_int('WATCHTOWER_MAX_REGISTRATIONS_PER_DAY', 12),
             max_active=_env_int('WATCHTOWER_MAX_ACTIVE', 2000),
             interval=_env_int('WATCHTOWER_INTERVAL', 60),
-            strict_funding=_env_int('WATCHTOWER_STRICT_FUNDING', 0) != 0,
+            strict_funding=_env_int('WATCHTOWER_STRICT_FUNDING', 1) != 0,
             **collaborators)
 
     # ------------------------------------------------------------ helpers
@@ -743,21 +755,29 @@ class Watchtower:
             self.logger.debug(f'watchtower: outspend from {base}: {_error_text(e)}')
             return None
 
-    async def _verified_spender(self, base, spender, txid, vout):
-        '''Fetch a spending tx and return it parsed, but only if its bytes
-        hash to the reported txid and it really spends our outpoint.'''
+    async def _fetch_tx(self, base, txid):
+        '''A transaction from one service, parsed, but only if its bytes hash
+        to txid; else None.'''
         try:
-            status, text = await self.http.get(f'{base}/tx/{spender}/hex')
+            status, text = await self.http.get(f'{base}/tx/{txid}/hex')
             if status != 200:
                 return None
             tx = parse_tx(bytes.fromhex(text.strip()))
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            self.logger.debug(f'watchtower: spender hex from {base}: {_error_text(e)}')
+            self.logger.debug(f'watchtower: tx hex from {base}: {_error_text(e)}')
             return None
-        if tx.txid != spender:
-            self.logger.warning(f'watchtower: {base} returned bytes that do not hash to {spender}')
+        if tx.txid != txid:
+            self.logger.warning(f'watchtower: {base} returned bytes that do not hash to {txid}')
+            return None
+        return tx
+
+    async def _verified_spender(self, base, spender, txid, vout):
+        '''Fetch a spending tx and return it parsed, but only if its bytes
+        hash to the reported txid and it really spends our outpoint.'''
+        tx = await self._fetch_tx(base, spender)
+        if tx is None:
             return None
         if not any((prev_hash, prev_idx) == (txid, vout)
                    for prev_hash, prev_idx, _script, _seq in tx.inputs):
@@ -768,11 +788,20 @@ class Watchtower:
 
     # ------------------------------------------------------------ registration
 
+    @staticmethod
+    def _funding_output_matches(tx, side, chain):
+        '''Raise unless output funding_vout of tx pays the side's contract
+        with exactly funding_value.'''
+        expected = (side['funding_value'], p2wsh_script(bytes.fromhex(side['htlc_script'])))
+        if side['funding_vout'] >= len(tx.outputs) or tx.outputs[side['funding_vout']] != expected:
+            raise WatchtowerError(f'the {chain} funding output does not match the package')
+
     async def _check_mars_funding(self, mars):
-        '''True if our node confirms the MARS lockbox, False if it could
-        not say. Raises if the node shows something different.'''
+        '''None if our node shows the MARS funding output paying the
+        contract, else why it could not be checked. Raises if the node
+        shows something different.'''
         if self.mars_raw_tx is None:
-            return False
+            return 'this server cannot look up MARS transactions'
         try:
             raw_hex = await self._daemon(self.mars_raw_tx(mars['funding_txid']),
                                          self.register_timeout)
@@ -780,26 +809,50 @@ class Watchtower:
             raise
         except Exception as e:
             self.logger.info(f'watchtower: MARS funding lookup unavailable: {_error_text(e)}')
-            return False
+            return 'this server could not check the MARS lockbox right now; try again shortly'
         if raw_hex is None:
-            if self.strict_funding:
-                raise WatchtowerError('the MARS lockbox transaction is not known to this '
-                                      'server yet; try again shortly')
-            return False
-        mismatch = WatchtowerError('the MARS funding output does not match the package')
+            return ('the MARS lockbox transaction is not known to this server yet; '
+                    'try again shortly')
         try:
             tx = parse_tx(bytes.fromhex(raw_hex))
         except (WatchtowerError, ValueError, TypeError):
-            return False
-        if tx.txid != mars['funding_txid']:
-            return False
-        if mars['funding_vout'] >= len(tx.outputs):
-            raise mismatch
-        value, script_pubkey = tx.outputs[mars['funding_vout']]
-        expected = p2wsh_script(bytes.fromhex(mars['htlc_script']))
-        if script_pubkey != expected or value != mars['funding_value']:
-            raise mismatch
-        return True
+            tx = None
+        if tx is None or tx.txid != mars['funding_txid']:
+            return 'this server could not read the MARS lockbox transaction'
+        self._funding_output_matches(tx, mars, 'MARS')
+        return None
+
+    async def _check_btc_funding(self, btc):
+        '''None if an Esplora service serves the Bitcoin funding transaction
+        (its bytes must hash to the txid) with the output paying the
+        contract, else why it could not be checked. Raises if the
+        transaction shows something different.'''
+        async def lookup():
+            for base in self.esplora_urls:
+                tx = await self._fetch_tx(base, btc['funding_txid'])
+                if tx is not None:
+                    self._funding_output_matches(tx, btc, 'Bitcoin')
+                    return None
+            return 'the Bitcoin lockbox transaction could not be found yet; try again shortly'
+        try:
+            return await asyncio.wait_for(lookup(), self.register_timeout)
+        except asyncio.TimeoutError:
+            return 'the Bitcoin lockbox could not be checked right now; try again shortly'
+
+    async def _check_funding(self, package):
+        '''Check both contracts against their funding outputs, and fetch
+        the Bitcoin tip, all at once. Returns (verified, btc_tip).'''
+        results = await asyncio.gather(self._check_mars_funding(package['mars']),
+                                       self._check_btc_funding(package['btc']),
+                                       self.recent_btc_tip(), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        mars_problem, btc_problem, btc_tip = results
+        problem = mars_problem or btc_problem
+        if problem and self.strict_funding:
+            raise WatchtowerError(problem)
+        return problem is None, btc_tip
 
     def _check_caps(self, tag, now):
         active = [r for r in self.watches.values() if self._active(r)]
@@ -838,10 +891,12 @@ class Watchtower:
         def existing_reply():
             existing = self.watches.get(watch_id)
             if existing is None:
+                # Watches stored before ids were package hashes keep their ids.
+                existing = next((r for r in self.watches.values()
+                                 if r.get('package') == core['package']), None)
+            if existing is None:
                 return None
-            if existing['package'] != core['package']:
-                raise WatchtowerError('a different package is already registered for this swap')
-            return {'watch_id': watch_id, 'expires_at': existing['expires_at']}
+            return {'watch_id': existing['watch_id'], 'expires_at': existing['expires_at']}
 
         reply = existing_reply()
         if reply:
@@ -849,8 +904,7 @@ class Watchtower:
         now = int(self.clock())
         self._check_caps(tag, now)
 
-        funding_verified = await self._check_mars_funding(core['package']['mars'])
-        btc_tip = await self.recent_btc_tip()
+        funding_verified, btc_tip = await self._check_funding(core['package'])
         mars_tip = self.mars_height() if self.mars_height else None
 
         # The awaits above let other registrations in; check again.
