@@ -1,5 +1,9 @@
 import asyncio
+import json
 import logging
+import shutil
+import ssl
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -731,6 +735,74 @@ def test_is_peer_address():
     assert not is_peer_address(PEER, [None, 'example.org', '192.0.2.45'])
     assert not is_peer_address('example.org', ['example.org'])
     assert not is_peer_address(None, [PEER])
+
+
+# ---------------------------------------------------------------- gossip TLS
+
+def test_gossip_verifies_certificates(monkeypatch, relay):
+    import electrumx.server.session as session_module
+    attempts = []
+
+    async def fake_open_connection(host, port, ssl=None):
+        attempts.append((host, port, ssl))
+        raise OSError('not connecting in a test')
+    monkeypatch.setattr(session_module.asyncio, 'open_connection', fake_open_connection)
+    session = session_for(monkeypatch, relay, MAKER)
+    tls_peer = SimpleNamespace(host='peer.example', ssl_port=50002, tcp_port=50001)
+    with pytest.raises(OSError):
+        call(session._push_offer_to_peer(tls_peer, offer()))
+    host, port, context = attempts[0]
+    assert (host, port) == ('peer.example', 50002)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
+
+    # No TLS port: nothing to verify, so no gossip in the clear.
+    tcp_peer = SimpleNamespace(host='peer.example', ssl_port=None, tcp_port=50001)
+    call(session._push_offer_to_peer(tcp_peer, offer()))
+    assert len(attempts) == 1
+
+
+@pytest.fixture
+def self_signed(tmp_path):
+    openssl = shutil.which('openssl')
+    if not openssl:
+        pytest.skip('openssl not available')
+    key, cert = tmp_path / 'key.pem', tmp_path / 'cert.pem'
+    subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                    '-keyout', str(key), '-out', str(cert), '-days', '2',
+                    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+                   check=True, capture_output=True)
+    return str(cert), str(key)
+
+
+def test_gossip_refuses_unverifiable_peer_unless_trusted(monkeypatch, relay, self_signed):
+    cert, key = self_signed
+    monkeypatch.delenv('ATOMICSWAP_GOSSIP_CAFILE', raising=False)
+    session = session_for(monkeypatch, relay, MAKER)
+    received = []
+
+    async def scenario():
+        async def handle(reader, writer):
+            received.append(await reader.readline())
+            writer.write(b'{"jsonrpc": "2.0", "id": 1, "result": true}\n')
+            await writer.drain()
+            writer.close()
+        server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        server_context.load_cert_chain(cert, key)
+        server = await asyncio.start_server(handle, '127.0.0.1', 0, ssl=server_context)
+        peer = SimpleNamespace(host='127.0.0.1', ssl_port=server.sockets[0].getsockname()[1],
+                               tcp_port=None)
+        try:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                await session._push_offer_to_peer(peer, offer())
+            monkeypatch.setenv('ATOMICSWAP_GOSSIP_CAFILE', cert)
+            await session._push_offer_to_peer(peer, offer())
+        finally:
+            server.close()
+            await server.wait_closed()
+    asyncio.run(scenario())
+    assert len(received) == 1
+    request = json.loads(received[0])
+    assert request['method'] == 'atomicswap.post_offer' and request['params'][1] is False
 
 
 # ---------------------------------------------------------------- configuration

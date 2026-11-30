@@ -49,6 +49,7 @@ import hmac
 import math
 import os
 import re
+import ssl
 import time
 from ipaddress import IPv6Address, ip_address
 
@@ -286,6 +287,16 @@ def validate_acceptance(acceptance):
     if 'timestamp' in acceptance:
         clean['timestamp'] = _number(acceptance['timestamp'], 'timestamp', 0, MAX_UINT32)
     return clean
+
+
+def gossip_ssl_context(cafile=None):
+    '''TLS context for pushing offers to peer servers. Certificates and
+    host names are verified; cafile (ATOMICSWAP_GOSSIP_CAFILE) adds trusted
+    certificates, for peers with a self-signed one.'''
+    context = ssl.create_default_context()
+    if cafile:
+        context.load_verify_locations(cafile)
+    return context
 
 
 def _normal_ip(host):

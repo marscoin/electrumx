@@ -34,7 +34,8 @@ from electrumx.lib.hash import (HASHX_LEN, Base58Error, hash_to_hex_str,
                                 hex_str_to_hash, sha256)
 from electrumx.lib.merkle import MerkleCache
 from electrumx.lib.text import sessions_lines
-from electrumx.server.atomicswap import SwapRelay, SwapRelayError, is_peer_address
+from electrumx.server.atomicswap import (SwapRelay, SwapRelayError, gossip_ssl_context,
+                                         is_peer_address)
 from electrumx.server.daemon import DaemonError
 from electrumx.server.peers import PeerManager
 from electrumx.server.watchtower import (PROTOCOL_VERSION as WATCHTOWER_VERSION,
@@ -1866,26 +1867,23 @@ class ElectrumX(SessionBase):
         for peer in peers:
             try:
                 await self._push_offer_to_peer(peer, offer)
+            except ssl.SSLError as e:
+                self.logger.info(f'atomicswap gossip to {peer.host}: TLS failed: {e}')
             except Exception as e:
                 self.logger.debug(
                     f'atomicswap gossip to {peer.host}: {e}')
 
     async def _push_offer_to_peer(self, peer, offer):
-        """Send a single offer to a specific peer via SSL JSON-RPC."""
-        import ssl as _ssl
+        """Send a single offer to a specific peer over TLS JSON-RPC.
+
+        The peer's certificate and host name are verified. Peers without
+        a TLS port are skipped rather than sent offers in the clear.
+        """
         import json as _json
-        # Find an SSL port
-        port = peer.ssl_port if peer.ssl_port else peer.tcp_port
+        port = peer.ssl_port
         if not port:
             return
-        use_ssl = peer.ssl_port is not None
-
-        ctx = None
-        if use_ssl:
-            ctx = _ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = _ssl.CERT_NONE
-
+        ctx = gossip_ssl_context(os.environ.get('ATOMICSWAP_GOSSIP_CAFILE'))
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(peer.host, port, ssl=ctx),
             timeout=10)
