@@ -25,15 +25,35 @@ set, tags change whenever the server restarts.
 These limits stop casual abuse. They don't stop someone with many
 addresses, which is why makers should also cap how much inventory can be
 locked at once.
+
+Every offer and acceptance is checked field by field before it is stored,
+and only the known fields are kept. One malformed entry must never stop
+the relay (or the wallets reading it) from working.
 '''
 
 import hashlib
 import hmac
+import math
 import os
+import re
 import time
 from ipaddress import IPv6Address, ip_address
 
+from electrumx.lib.hash import Base58
+from electrumx.lib.segwit_addr import decode_segwit_address
+
 DAY = 24 * 3600
+COIN = 100_000_000
+MAX_MARS_SAT = 50_000_000 * COIN      # far above the Marscoin supply, below 2**53
+MAX_BTC_SAT = 21_000_000 * COIN
+MAX_UINT32 = 0xffffffff
+MAX_OFFER_HOURS = 24                  # how far in the future expires_at may be
+# Base58 version bytes: Marscoin's own (50 'M', 52 P2SH) and those in this
+# server's coin definition (0x30, 0x05).
+MARS_BASE58_VERSIONS = (50, 52, 0x30, 0x05)
+
+_HEX = re.compile(r'[0-9a-f]*')
+_SIGNATURE = re.compile(r'[A-Za-z0-9+/=]{0,200}')
 
 
 class SwapRelayError(Exception):
@@ -45,14 +65,176 @@ def _env_int(name, default):
     return int(value) if value not in (None, '') else default
 
 
+# ---------------------------------------------------------------- validation
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _finite(value):
+    '''value as a number if it is a finite int or float, else None.'''
+    if _is_int(value):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
+
+
+def _int(value, name, low, high):
+    if not _is_int(value):
+        raise SwapRelayError(f'{name} must be an integer')
+    if not low <= value <= high:
+        raise SwapRelayError(f'{name} is out of range')
+    return value
+
+
+def _number(value, name, low, high):
+    number = _finite(value)
+    if number is None:
+        raise SwapRelayError(f'{name} must be a number')
+    if not low <= number <= high:
+        raise SwapRelayError(f'{name} is out of range')
+    return number
+
+
+def _hex(value, name, nbytes):
+    '''Lowercase hex of exactly nbytes bytes.'''
+    if (not isinstance(value, str) or len(value) != 2 * nbytes
+            or not _HEX.fullmatch(value)):
+        raise SwapRelayError(f'{name} must be {nbytes} bytes of lowercase hex')
+    return value
+
+
+def _pubkey(value, name):
+    _hex(value, name, 33)
+    if value[:2] not in ('02', '03'):
+        raise SwapRelayError(f'{name} must be a compressed public key')
+    return value
+
+
+def check_offer_id(value):
+    '''Offer ids are 8 to 64 lowercase hex characters.'''
+    if (not isinstance(value, str) or not 8 <= len(value) <= 64
+            or not _HEX.fullmatch(value)):
+        raise SwapRelayError('offer_id must be 8 to 64 lowercase hex characters')
+    return value
+
+
+def _mars_address(value, name, p2wsh_only=False):
+    '''An empty string or a well-formed Marscoin address: bech32 with the
+    "mars" prefix, or base58check with a Marscoin version byte.'''
+    if not isinstance(value, str) or len(value) > 100:
+        raise SwapRelayError(f'{name} must be a Marscoin address')
+    if not value:
+        return value
+    if value.lower().startswith('mars1'):
+        try:
+            version, program = decode_segwit_address('mars', value)
+        except Exception:
+            version, program = None, None
+        ok = program is not None and value == value.lower()
+        if p2wsh_only:
+            ok = ok and version == 0 and len(program) == 32
+    else:
+        try:
+            raw = Base58.decode_check(value)
+        except Exception:
+            raw = b''
+        ok = (not p2wsh_only and len(raw) == 21
+              and raw[0] in MARS_BASE58_VERSIONS)
+    if not ok:
+        kind = 'Marscoin P2WSH address' if p2wsh_only else 'Marscoin address'
+        raise SwapRelayError(f'{name} must be a {kind}')
+    return value
+
+
+def btc_p2wsh_address(value, name):
+    '''A lowercase Bitcoin mainnet P2WSH (bc1q, 32-byte program) address.'''
+    if not isinstance(value, str) or len(value) > 100 or value != value.lower():
+        raise SwapRelayError(f'{name} must be a Bitcoin P2WSH address')
+    try:
+        version, program = decode_segwit_address('bc', value)
+    except Exception:
+        version, program = None, None
+    if version != 0 or program is None or len(program) != 32:
+        raise SwapRelayError(f'{name} must be a Bitcoin P2WSH address')
+    return value
+
+
+OFFER_REQUIRED = ('offer_id', 'mars_amount_sat', 'btc_amount_sat', 'maker_pubkey',
+                  'payment_hash160', 'mars_locktime', 'expires_at')
+ACCEPTANCE_REQUIRED = ('taker_pubkey', 'btc_htlc_address', 'btc_locktime')
+
+
+def _require(record, fields, what):
+    if not isinstance(record, dict):
+        raise SwapRelayError(f'{what} must be an object')
+    for field in fields:
+        if field not in record:
+            raise SwapRelayError(f'missing field: {field}')
+
+
+def validate_offer(offer, now, max_offer_seconds=MAX_OFFER_HOURS * 3600):
+    '''Check every field of a posted offer and return a clean copy with
+    exactly the fields wallets expect. Unknown fields are dropped.'''
+    _require(offer, OFFER_REQUIRED, 'offer')
+    mars_sat = _int(offer['mars_amount_sat'], 'mars_amount_sat', 1, MAX_MARS_SAT)
+    btc_sat = _int(offer['btc_amount_sat'], 'btc_amount_sat', 1, MAX_BTC_SAT)
+    # rate is informational (BTC per MARS); it must agree with the amounts.
+    implied = btc_sat / mars_sat
+    rate = offer.get('rate', implied)
+    rate = _number(rate, 'rate', 0, MAX_BTC_SAT)
+    if abs(rate - implied) > implied * 0.01:
+        raise SwapRelayError('rate does not match the amounts')
+    script = offer.get('mars_htlc_script', '')
+    if (not isinstance(script, str) or len(script) > 512 or len(script) % 2
+            or not _HEX.fullmatch(script)):
+        raise SwapRelayError('mars_htlc_script must be lowercase hex')
+    signature = offer.get('signature', '')
+    if not isinstance(signature, str) or not _SIGNATURE.fullmatch(signature):
+        raise SwapRelayError('signature is not valid')
+    return {
+        'offer_id': check_offer_id(offer['offer_id']),
+        'mars_amount_sat': mars_sat,
+        'btc_amount_sat': btc_sat,
+        'rate': rate,
+        'maker_pubkey': _pubkey(offer['maker_pubkey'], 'maker_pubkey'),
+        'payment_hash160': _hex(offer['payment_hash160'], 'payment_hash160', 20),
+        'mars_htlc_address': _mars_address(offer.get('mars_htlc_address', ''),
+                                           'mars_htlc_address', p2wsh_only=True),
+        'mars_htlc_script': script,
+        'mars_locktime': _int(offer['mars_locktime'], 'mars_locktime', 1, MAX_UINT32),
+        'expires_at': _number(offer['expires_at'], 'expires_at',
+                              now, now + max_offer_seconds),
+        'maker_address': _mars_address(offer.get('maker_address', ''), 'maker_address'),
+        'last_seen': _number(offer.get('last_seen', 0), 'last_seen', 0, MAX_UINT32),
+        'signature': signature,
+    }
+
+
+def validate_acceptance(acceptance):
+    '''Check every field of an acceptance and return a clean copy.'''
+    _require(acceptance, ACCEPTANCE_REQUIRED, 'acceptance')
+    clean = {
+        'taker_pubkey': _pubkey(acceptance['taker_pubkey'], 'taker_pubkey'),
+        'btc_htlc_address': btc_p2wsh_address(acceptance['btc_htlc_address'],
+                                              'btc_htlc_address'),
+        'btc_locktime': _int(acceptance['btc_locktime'], 'btc_locktime', 1, MAX_UINT32),
+    }
+    if 'timestamp' in acceptance:
+        clean['timestamp'] = _number(acceptance['timestamp'], 'timestamp', 0, MAX_UINT32)
+    return clean
+
+
 class SwapRelay:
 
     def __init__(self, secret=None, max_open_per_tag=1, max_accepts_per_day=6,
-                 strike_hours=24, clock=time.time):
+                 strike_hours=24, max_offer_hours=MAX_OFFER_HOURS, clock=time.time):
         self.secret = secret or os.urandom(32)
         self.max_open_per_tag = max_open_per_tag
         self.max_accepts_per_day = max_accepts_per_day
         self.strike_seconds = strike_hours * 3600
+        self.max_offer_seconds = max_offer_hours * 3600
         self.clock = clock
         self.offers = {}        # offer_id -> offer dict
         self.owner = {}         # offer_id -> poster tag, or None if relayed by a peer
@@ -70,6 +252,7 @@ class SwapRelay:
             max_open_per_tag=_env_int('ATOMICSWAP_MAX_OPEN_PER_CLIENT', 1),
             max_accepts_per_day=_env_int('ATOMICSWAP_MAX_ACCEPTS_PER_DAY', 6),
             strike_hours=_env_int('ATOMICSWAP_BLOCK_HOURS', 24),
+            max_offer_hours=_env_int('ATOMICSWAP_MAX_OFFER_HOURS', MAX_OFFER_HOURS),
         )
 
     # ------------------------------------------------------------ identity
@@ -92,23 +275,32 @@ class SwapRelay:
     # ------------------------------------------------------------ housekeeping
 
     def _prune(self):
+        '''Drop what has expired. Anything that can't be read as a time
+        counts as expired, so bad data can never make this raise.'''
         now = self.clock()
+
+        def when(record, field):
+            return _finite(record.get(field)) if isinstance(record, dict) else None
+
         for offer_id in [k for k, v in self.offers.items()
-                         if v.get('expires_at', 0) < now]:
+                         if when(v, 'expires_at') is None or when(v, 'expires_at') < now]:
             del self.offers[offer_id]
             self.owner.pop(offer_id, None)
             self.seen.discard(offer_id)
         for offer_id in [k for k, v in self.acceptances.items()
-                         if v['accepted_at'] <= now - DAY]:
+                         if when(v, 'accepted_at') is None
+                         or when(v, 'accepted_at') <= now - DAY]:
             del self.acceptances[offer_id]
             self.accept_owner.pop(offer_id, None)
         for tag in list(self.accept_times):
-            recent = [t for t in self.accept_times[tag] if t > now - DAY]
+            times = self.accept_times[tag]
+            recent = [t for t in times if (_finite(t) or 0) > now - DAY] \
+                if isinstance(times, list) else []
             if recent:
                 self.accept_times[tag] = recent
             else:
                 del self.accept_times[tag]
-        for tag in [k for k, v in self.blocked_until.items() if v <= now]:
+        for tag in [k for k, v in self.blocked_until.items() if (_finite(v) or 0) <= now]:
             del self.blocked_until[tag]
 
     # ------------------------------------------------------------ offers
@@ -118,9 +310,11 @@ class SwapRelay:
         return list(self.offers.values())
 
     def post_offer(self, offer, host=None, from_peer=False):
-        '''Store an offer. Returns True if it is new and should be gossiped.'''
-        offer_id = offer['offer_id']
+        '''Check and store an offer. Returns True if it is new and should be
+        gossiped. Raises SwapRelayError if any field is unacceptable.'''
         self._prune()
+        offer = validate_offer(offer, self.clock(), self.max_offer_seconds)
+        offer_id = offer['offer_id']
         if offer_id in self.offers:
             # Only the original poster may replace an offer. Relayed copies
             # never overwrite, and nobody can claim a relayed offer.
@@ -135,6 +329,7 @@ class SwapRelay:
         return is_new
 
     def cancel_offer(self, offer_id, host):
+        check_offer_id(offer_id)
         if offer_id not in self.offers:
             return False
         if self.owner.get(offer_id) != self.tag(host):
@@ -148,6 +343,8 @@ class SwapRelay:
     # ------------------------------------------------------------ acceptances
 
     def accept_offer(self, offer_id, acceptance, host):
+        check_offer_id(offer_id)
+        acceptance = validate_acceptance(acceptance)
         self._prune()
         if offer_id not in self.offers:
             raise SwapRelayError('unknown or expired offer')
@@ -182,11 +379,14 @@ class SwapRelay:
 
     def get_acceptance(self, offer_id):
         self._prune()
+        if not isinstance(offer_id, str):
+            return None
         return self.acceptances.get(offer_id)
 
     def report_abandoned(self, offer_id, host):
         '''The maker reports that the taker never funded the BTC lockbox.
         Works until the acceptance record expires, a day after acceptance.'''
+        check_offer_id(offer_id)
         self._prune()
         if offer_id not in self.acceptances:
             return False

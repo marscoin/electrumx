@@ -1710,26 +1710,22 @@ class ElectrumX(SessionBase):
         peer servers. Peers call with _gossip=False to prevent
         infinite propagation loops; those relayed copies never
         overwrite an existing offer.
-        """
-        if not isinstance(offer, dict):
-            raise RPCError(BAD_REQUEST, 'offer must be a dict')
-        offer_id = offer.get('offer_id')
-        if not offer_id:
-            raise RPCError(BAD_REQUEST, 'offer must have offer_id')
-        required = ['mars_amount_sat', 'btc_amount_sat', 'maker_pubkey',
-                    'payment_hash160', 'expires_at']
-        for field in required:
-            if field not in offer:
-                raise RPCError(BAD_REQUEST, f'missing field: {field}')
 
-        is_new = self._swap_relay().post_offer(
-            offer, self._swap_client(), from_peer=not _gossip)
+        Every field is checked (see atomicswap.validate_offer); only the
+        checked copy is stored and gossiped.
+        """
+        relay = self._swap_relay()
+        try:
+            is_new = relay.post_offer(offer, self._swap_client(), from_peer=not _gossip)
+        except SwapRelayError as e:
+            raise RPCError(BAD_REQUEST, str(e))
+        offer_id = offer['offer_id']
         self.logger.info(f'Atomic swap offer posted: {offer_id[:8]} '
                          f'(gossip={_gossip and is_new})')
 
         # Gossip to peers (fire and forget)
-        if _gossip and is_new:
-            asyncio.create_task(self._gossip_offer_to_peers(offer))
+        if _gossip and is_new and offer_id in relay.offers:
+            asyncio.create_task(self._gossip_offer_to_peers(relay.offers[offer_id]))
         return True
 
     async def atomicswap_cancel_offer(self, offer_id):
@@ -1753,16 +1749,10 @@ class ElectrumX(SessionBase):
             'timestamp': float,
         }
         """
-        if not isinstance(acceptance, dict):
-            raise RPCError(BAD_REQUEST, 'acceptance must be a dict')
-        required = ['taker_pubkey', 'btc_htlc_address']
-        for field in required:
-            if field not in acceptance:
-                raise RPCError(BAD_REQUEST, f'missing field: {field}')
         try:
             self._swap_relay().accept_offer(offer_id, acceptance, self._swap_client())
         except SwapRelayError as e:
-            self.logger.info(f'Atomic swap accept refused for {offer_id[:8]}: {e}')
+            self.logger.info(f'Atomic swap accept refused for {str(offer_id)[:8]}: {e}')
             raise RPCError(BAD_REQUEST, str(e))
         self.logger.info(f'Atomic swap offer accepted: {offer_id[:8]}')
         return True

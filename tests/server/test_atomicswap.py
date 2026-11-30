@@ -1,10 +1,30 @@
-import pytest
+import asyncio
+import logging
+from types import SimpleNamespace
 
+import pytest
+from aiorpcx import RPCError
+
+from electrumx.lib.hash import Base58
+from electrumx.lib.segwit_addr import encode_segwit_address
 from electrumx.server.atomicswap import DAY, SwapRelay, SwapRelayError
 
 MAKER = '198.51.100.7'
 TAKER = '203.0.113.10'
 OTHER = '203.0.113.99'
+BTC_P2WSH = encode_segwit_address('bc', 0, bytes(range(32)))
+BTC_P2WSH_2 = encode_segwit_address('bc', 0, bytes(range(1, 33)))
+MARS_P2PKH = Base58.encode_check(bytes([50]) + bytes(range(20)))      # 'M...'
+MARS_P2SH = Base58.encode_check(bytes([52]) + bytes(range(20)))
+MARS_P2WPKH = encode_segwit_address('mars', 0, bytes(range(20)))
+MARS_P2WSH = encode_segwit_address('mars', 0, bytes(range(32)))
+ELECTRUM_OFFER_FIELDS = {'offer_id', 'mars_amount_sat', 'btc_amount_sat', 'rate', 'maker_pubkey',
+                         'payment_hash160', 'mars_htlc_address', 'mars_htlc_script',
+                         'mars_locktime', 'expires_at', 'maker_address', 'last_seen', 'signature'}
+
+
+def oid(n):
+    return f'{n:032x}'
 
 
 class Clock:
@@ -15,16 +35,26 @@ class Clock:
         return self.now
 
 
-def offer(offer_id='o1', expires_in=3600, now=1_000_000.0, **extra):
+def offer(offer_id=oid(1), expires_in=900, now=1_000_000.0, **extra):
+    '''Shaped like Electrum-Mars's SwapOffer, as its automaker posts it.'''
     o = {'offer_id': offer_id, 'mars_amount_sat': 104_0000_0000, 'btc_amount_sat': 3652,
-         'maker_pubkey': '02' + 'aa' * 32, 'payment_hash160': 'bb' * 20,
-         'expires_at': now + expires_in}
+         'maker_pubkey': '02' + 'aa' * 32,
+         'payment_hash160': 'bb' * 20, 'mars_htlc_address': '', 'mars_htlc_script': '',
+         'mars_locktime': 3_598_452, 'expires_at': now + expires_in,
+         'maker_address': MARS_P2PKH, 'last_seen': now,
+         'signature': ''}
     o.update(extra)
+    if 'rate' not in extra:
+        try:
+            o['rate'] = o['btc_amount_sat'] / o['mars_amount_sat']
+        except (TypeError, ZeroDivisionError):
+            o['rate'] = 3652 / 104_0000_0000
     return o
 
 
-def acceptance(pubkey='03' + 'cc' * 32, address='bc1qtaker'):
-    return {'taker_pubkey': pubkey, 'btc_htlc_address': address, 'btc_locktime': 900_000}
+def acceptance(pubkey='03' + 'cc' * 32, address=BTC_P2WSH):
+    return {'taker_pubkey': pubkey, 'btc_htlc_address': address, 'btc_locktime': 975_238,
+            'timestamp': 1_000_000.0}
 
 
 @pytest.fixture
@@ -64,7 +94,7 @@ def test_ipv4_mapped_ipv6_matches_ipv4(relay):
 
 def test_post_and_list(relay):
     assert relay.post_offer(offer(), MAKER) is True
-    assert [o['offer_id'] for o in relay.get_offers()] == ['o1']
+    assert [o['offer_id'] for o in relay.get_offers()] == [oid(1)]
 
 
 def test_expired_offers_disappear(relay, clock):
@@ -86,158 +116,405 @@ def test_peer_copy_never_overwrites_and_cannot_be_claimed(relay):
     relay.post_offer(offer(btc_amount_sat=1), OTHER, from_peer=True)
     assert relay.get_offers()[0]['btc_amount_sat'] == 3652
 
-    relay.post_offer(offer('o2'), OTHER, from_peer=True)
-    relay.post_offer(offer('o2', btc_amount_sat=1), OTHER)
+    relay.post_offer(offer(oid(2)), OTHER, from_peer=True)
+    relay.post_offer(offer(oid(2), btc_amount_sat=1), OTHER)
     with pytest.raises(SwapRelayError):
-        relay.cancel_offer('o2', OTHER)
+        relay.cancel_offer(oid(2), OTHER)
 
 
 def test_gossip_only_once(relay):
     assert relay.post_offer(offer(), MAKER) is True
-    relay.cancel_offer('o1', MAKER)
+    relay.cancel_offer(oid(1), MAKER)
     assert relay.post_offer(offer(), MAKER) is False
 
 
 def test_only_poster_can_cancel(relay):
     relay.post_offer(offer(), MAKER)
     with pytest.raises(SwapRelayError):
-        relay.cancel_offer('o1', OTHER)
-    assert relay.cancel_offer('o1', MAKER) is True
-    assert relay.cancel_offer('o1', MAKER) is False
+        relay.cancel_offer(oid(1), OTHER)
+    assert relay.cancel_offer(oid(1), MAKER) is True
+    assert relay.cancel_offer(oid(1), MAKER) is False
 
 
 # ---------------------------------------------------------------- acceptances
 
 def test_first_accept_wins(relay):
     relay.post_offer(offer(), MAKER)
-    assert relay.accept_offer('o1', acceptance(), TAKER) is True
+    assert relay.accept_offer(oid(1), acceptance(), TAKER) is True
     with pytest.raises(SwapRelayError, match='already taken'):
-        relay.accept_offer('o1', acceptance(pubkey='03' + 'dd' * 32), OTHER)
-    assert relay.get_acceptance('o1')['taker_tag'] == relay.tag(TAKER)
+        relay.accept_offer(oid(1), acceptance(pubkey='03' + 'dd' * 32), OTHER)
+    assert relay.get_acceptance(oid(1))['taker_tag'] == relay.tag(TAKER)
 
 
 def test_retrying_the_same_accept_is_fine(relay):
     relay.post_offer(offer(), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
-    assert relay.accept_offer('o1', acceptance(), TAKER) is True
+    relay.accept_offer(oid(1), acceptance(), TAKER)
+    assert relay.accept_offer(oid(1), acceptance(), TAKER) is True
 
 
 def test_cannot_accept_unknown_or_expired_offer(relay, clock):
     with pytest.raises(SwapRelayError, match='unknown'):
-        relay.accept_offer('nope', acceptance(), TAKER)
+        relay.accept_offer(oid(999), acceptance(), TAKER)
     relay.post_offer(offer(expires_in=10), MAKER)
     clock.now += 11
     with pytest.raises(SwapRelayError, match='unknown'):
-        relay.accept_offer('o1', acceptance(), TAKER)
+        relay.accept_offer(oid(1), acceptance(), TAKER)
 
 
 def test_acceptance_carries_tag_not_ip(relay):
     relay.post_offer(offer(), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
-    record = relay.get_acceptance('o1')
+    relay.accept_offer(oid(1), acceptance(), TAKER)
+    record = relay.get_acceptance(oid(1))
     assert TAKER not in repr(record)
     assert record['taker_pubkey'] == acceptance()['taker_pubkey']
 
 
 def test_one_open_acceptance_per_client(relay):
-    relay.post_offer(offer('o1'), MAKER)
-    relay.post_offer(offer('o2'), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
     with pytest.raises(SwapRelayError, match='in progress'):
-        relay.accept_offer('o2', acceptance(), TAKER)
-    relay.accept_offer('o2', acceptance(), OTHER)
+        relay.accept_offer(oid(2), acceptance(), TAKER)
+    relay.accept_offer(oid(2), acceptance(), OTHER)
 
 
 def test_open_slot_frees_when_offer_ends(relay):
-    relay.post_offer(offer('o1'), MAKER)
-    relay.post_offer(offer('o2'), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
-    relay.cancel_offer('o1', MAKER)
-    relay.accept_offer('o2', acceptance(), TAKER)
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
+    relay.cancel_offer(oid(1), MAKER)
+    relay.accept_offer(oid(2), acceptance(), TAKER)
 
 
 def test_open_slot_frees_when_offer_expires(relay, clock):
-    relay.post_offer(offer('o1', expires_in=60), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
+    relay.post_offer(offer(oid(1), expires_in=60), MAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
     clock.now += 61
-    relay.post_offer(offer('o2', now=clock.now), MAKER)
-    assert relay.accept_offer('o2', acceptance(), TAKER) is True
+    relay.post_offer(offer(oid(2), now=clock.now), MAKER)
+    assert relay.accept_offer(oid(2), acceptance(), TAKER) is True
 
 
 def test_acceptance_outlives_its_offer(relay, clock):
     # The maker polls every 30 s; an acceptance made just before the offer
     # expires must still reach it.
     relay.post_offer(offer(expires_in=60), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
     clock.now += 61
     assert relay.get_offers() == []
-    assert relay.get_acceptance('o1')['taker_pubkey'] == acceptance()['taker_pubkey']
+    assert relay.get_acceptance(oid(1))['taker_pubkey'] == acceptance()['taker_pubkey']
     clock.now += DAY
-    assert relay.get_acceptance('o1') is None
+    assert relay.get_acceptance(oid(1)) is None
 
 
 def test_daily_limit(relay, clock):
     for i in range(3):
-        relay.post_offer(offer(f'o{i}'), MAKER)
-        relay.accept_offer(f'o{i}', acceptance(), TAKER)
-        relay.cancel_offer(f'o{i}', MAKER)
-    relay.post_offer(offer('o9', now=clock.now), MAKER)
+        relay.post_offer(offer(oid(100 + i)), MAKER)
+        relay.accept_offer(oid(100 + i), acceptance(), TAKER)
+        relay.cancel_offer(oid(100 + i), MAKER)
+    relay.post_offer(offer(oid(9), now=clock.now), MAKER)
     with pytest.raises(SwapRelayError, match='daily limit'):
-        relay.accept_offer('o9', acceptance(), TAKER)
+        relay.accept_offer(oid(9), acceptance(), TAKER)
     clock.now += DAY + 1
-    relay.post_offer(offer('o10', now=clock.now), MAKER)
-    assert relay.accept_offer('o10', acceptance(), TAKER) is True
+    relay.post_offer(offer(oid(10), now=clock.now), MAKER)
+    assert relay.accept_offer(oid(10), acceptance(), TAKER) is True
 
 
 # ---------------------------------------------------------------- abandoned swaps
 
 def test_report_abandoned_blocks_taker(relay, clock):
-    relay.post_offer(offer('o1'), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
-    assert relay.report_abandoned('o1', MAKER) is True
-    assert relay.get_acceptance('o1') is None
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
+    assert relay.report_abandoned(oid(1), MAKER) is True
+    assert relay.get_acceptance(oid(1)) is None
 
-    relay.post_offer(offer('o2'), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
     with pytest.raises(SwapRelayError, match='abandoned'):
-        relay.accept_offer('o2', acceptance(), TAKER)
-    relay.accept_offer('o2', acceptance(), OTHER)
+        relay.accept_offer(oid(2), acceptance(), TAKER)
+    relay.accept_offer(oid(2), acceptance(), OTHER)
 
     clock.now += 24 * 3600 + 1
-    relay.post_offer(offer('o3', now=clock.now), MAKER)
-    assert relay.accept_offer('o3', acceptance(), TAKER) is True
+    relay.post_offer(offer(oid(3), now=clock.now), MAKER)
+    assert relay.accept_offer(oid(3), acceptance(), TAKER) is True
 
 
 def test_report_after_offer_expired(relay, clock):
     # Makers notice abandonment hours later, long after the 15-minute offer.
     relay.post_offer(offer(expires_in=900), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
     clock.now += 8 * 3600
     with pytest.raises(SwapRelayError, match='only the client'):
-        relay.report_abandoned('o1', OTHER)
-    assert relay.report_abandoned('o1', MAKER) is True
-    relay.post_offer(offer('o2', now=clock.now), MAKER)
+        relay.report_abandoned(oid(1), OTHER)
+    assert relay.report_abandoned(oid(1), MAKER) is True
+    relay.post_offer(offer(oid(2), now=clock.now), MAKER)
     with pytest.raises(SwapRelayError, match='abandoned'):
-        relay.accept_offer('o2', acceptance(), TAKER)
+        relay.accept_offer(oid(2), acceptance(), TAKER)
 
 
 def test_relayed_offer_acceptance_cannot_be_reported(relay):
     relay.post_offer(offer(), MAKER, from_peer=True)
-    relay.accept_offer('o1', acceptance(), TAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
     with pytest.raises(SwapRelayError, match='only the client'):
-        relay.report_abandoned('o1', MAKER)
+        relay.report_abandoned(oid(1), MAKER)
 
 
 def test_only_poster_can_report(relay):
     relay.post_offer(offer(), MAKER)
-    relay.accept_offer('o1', acceptance(), TAKER)
+    relay.accept_offer(oid(1), acceptance(), TAKER)
     with pytest.raises(SwapRelayError, match='only the client'):
-        relay.report_abandoned('o1', OTHER)
-    assert relay.get_acceptance('o1') is not None
+        relay.report_abandoned(oid(1), OTHER)
+    assert relay.get_acceptance(oid(1)) is not None
 
 
 def test_report_without_acceptance_is_noop(relay):
     relay.post_offer(offer(), MAKER)
-    assert relay.report_abandoned('o1', MAKER) is False
+    assert relay.report_abandoned(oid(1), MAKER) is False
+
+
+# ---------------------------------------------------------------- malformed input (H4)
+
+NOW = 1_000_000.0
+BAD_OFFERS = {
+    'not an object': ('offer', 'must be an object'),
+    'missing expires_at': ({k: v for k, v in offer().items() if k != 'expires_at'},
+                           'missing field: expires_at'),
+    'missing mars_locktime': ({k: v for k, v in offer().items() if k != 'mars_locktime'},
+                              'missing field: mars_locktime'),
+    'expires_at a string': (offer(expires_at='soon'), 'expires_at must be a number'),
+    'expires_at null': (offer(expires_at=None), 'expires_at must be a number'),
+    'expires_at a list': (offer(expires_at=[1]), 'expires_at must be a number'),
+    'expires_at NaN': (offer(expires_at=float('nan')), 'expires_at must be a number'),
+    'expires_at infinite': (offer(expires_at=float('inf')), 'expires_at must be a number'),
+    'expires_at bool': (offer(expires_at=True), 'expires_at must be a number'),
+    'expires_at past': (offer(expires_at=NOW - 1), 'expires_at is out of range'),
+    'expires_at far future': (offer(expires_at=NOW + 25 * 3600), 'expires_at is out of range'),
+    'expires_at huge int': (offer(expires_at=10 ** 400), 'expires_at is out of range'),
+    'offer_id not hex': (offer(offer_id='o1'), 'offer_id'),
+    'offer_id uppercase': (offer(offer_id='AB' * 16), 'offer_id'),
+    'offer_id too long': (offer(offer_id='ab' * 33), 'offer_id'),
+    'offer_id too short': (offer(offer_id='abcdef1'), 'offer_id'),
+    'offer_id a number': (offer(offer_id=12345678), 'offer_id'),
+    'offer_id a dict': (offer(offer_id={'a': 1}), 'offer_id'),
+    'mars amount zero': (offer(mars_amount_sat=0, rate=0), 'mars_amount_sat is out of range'),
+    'mars amount negative': (offer(mars_amount_sat=-5), 'mars_amount_sat is out of range'),
+    'mars amount huge': (offer(mars_amount_sat=10 ** 30), 'mars_amount_sat is out of range'),
+    'mars amount float': (offer(mars_amount_sat=1.5e10), 'mars_amount_sat must be an integer'),
+    'mars amount string': (offer(mars_amount_sat='10400000000'), 'must be an integer'),
+    'btc amount zero': (offer(btc_amount_sat=0), 'btc_amount_sat is out of range'),
+    'btc amount above 21M BTC': (offer(btc_amount_sat=21_000_001 * 10 ** 8),
+                                 'btc_amount_sat is out of range'),
+    'btc amount bool': (offer(btc_amount_sat=True), 'btc_amount_sat must be an integer'),
+    'rate not matching': (offer(rate=1.0), 'rate does not match'),
+    'rate NaN': (offer(rate=float('nan')), 'rate must be a number'),
+    'maker_pubkey uncompressed': (offer(maker_pubkey='04' + 'aa' * 64), 'maker_pubkey'),
+    'maker_pubkey wrong prefix': (offer(maker_pubkey='05' + 'aa' * 32), 'compressed'),
+    'maker_pubkey short': (offer(maker_pubkey='02' + 'aa' * 31), '33 bytes'),
+    'maker_pubkey not hex': (offer(maker_pubkey='02' + 'zz' * 32), '33 bytes'),
+    'maker_pubkey uppercase': (offer(maker_pubkey='02' + 'AA' * 32), '33 bytes'),
+    'payment_hash160 short': (offer(payment_hash160='bb' * 19), '20 bytes'),
+    'payment_hash160 sha256-sized': (offer(payment_hash160='bb' * 32), '20 bytes'),
+    'payment_hash160 a number': (offer(payment_hash160=7), '20 bytes'),
+    'mars_locktime string': (offer(mars_locktime='3598452'), 'mars_locktime must be an integer'),
+    'mars_locktime float': (offer(mars_locktime=3598452.0), 'mars_locktime must be an integer'),
+    'mars_locktime negative': (offer(mars_locktime=-1), 'mars_locktime is out of range'),
+    'mars_htlc_address btc address': (offer(mars_htlc_address=BTC_P2WSH), 'P2WSH'),
+    'mars_htlc_address p2wpkh': (offer(mars_htlc_address=MARS_P2WPKH), 'P2WSH'),
+    'mars_htlc_address garbage': (offer(mars_htlc_address='mars1xyz'), 'P2WSH'),
+    'mars_htlc_script not hex': (offer(mars_htlc_script='zz'), 'mars_htlc_script'),
+    'mars_htlc_script odd': (offer(mars_htlc_script='abc'), 'mars_htlc_script'),
+    'mars_htlc_script too long': (offer(mars_htlc_script='ab' * 300), 'mars_htlc_script'),
+    'maker_address bad checksum': (offer(maker_address=MARS_P2PKH[:-1] + 'x'), 'maker_address'),
+    'maker_address bitcoin': (offer(maker_address=BTC_P2WSH), 'maker_address'),
+    'maker_address a number': (offer(maker_address=5), 'maker_address'),
+    'last_seen string': (offer(last_seen='now'), 'last_seen must be a number'),
+    'last_seen negative': (offer(last_seen=-1), 'last_seen is out of range'),
+    'signature not text': (offer(signature=['x']), 'signature'),
+    'signature too long': (offer(signature='a' * 201), 'signature'),
+    'signature with markup': (offer(signature='<script>'), 'signature'),
+}
+
+
+@pytest.mark.parametrize('name', list(BAD_OFFERS))
+def test_malformed_offer_refused(relay, name):
+    bad, match = BAD_OFFERS[name]
+    for from_peer in (False, True):
+        with pytest.raises(SwapRelayError, match=match):
+            relay.post_offer(bad, MAKER, from_peer=from_peer)
+    assert relay.get_offers() == []
+
+
+def test_bad_expiry_cannot_stop_the_relay(relay):
+    # H4: one offer whose expires_at is not a number used to make every
+    # later call raise, until the server restarted.
+    with pytest.raises(SwapRelayError):
+        relay.post_offer(offer(oid(1), expires_at='soon'), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
+    assert [o['offer_id'] for o in relay.get_offers()] == [oid(2)]
+    relay.accept_offer(oid(2), acceptance(), TAKER)
+    assert relay.get_acceptance(oid(2))['taker_pubkey'] == acceptance()['taker_pubkey']
+
+
+def test_prune_survives_bad_stored_data(relay, clock):
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.offers[oid(2)] = {'offer_id': oid(2), 'expires_at': 'soon'}
+    relay.offers[oid(3)] = 'not even a dict'
+    relay.offers[oid(4)] = {'offer_id': oid(4), 'expires_at': float('nan')}
+    relay.acceptances[oid(5)] = {'accepted_at': None}
+    relay.acceptances[oid(6)] = ['junk']
+    relay.accept_times['t1'] = [None, 'x', clock.now]
+    relay.accept_times['t2'] = 'junk'
+    relay.blocked_until['t3'] = 'later'
+    assert [o['offer_id'] for o in relay.get_offers()] == [oid(1)]
+    assert set(relay.offers) == {oid(1)}
+    assert relay.acceptances == {}
+    assert relay.accept_times == {'t1': [clock.now]}
+    assert relay.blocked_until == {}
+    relay.post_offer(offer(oid(7)), MAKER)
+    relay.accept_offer(oid(7), acceptance(), TAKER)
+
+
+def test_stored_offer_has_exactly_the_wallet_fields(relay):
+    # Electrum-Mars builds SwapOffer(**item) from every listed offer, so an
+    # unknown or missing field would break its whole order book.
+    relay.post_offer(offer(evil='x' * 1000, __class__='boom'), MAKER)
+    minimal = {k: v for k, v in offer(oid(2)).items()
+               if k in ('offer_id', 'mars_amount_sat', 'btc_amount_sat', 'maker_pubkey',
+                        'payment_hash160', 'mars_locktime', 'expires_at')}
+    relay.post_offer(minimal, MAKER)
+    listed = {o['offer_id']: o for o in relay.get_offers()}
+    assert set(listed[oid(1)]) == ELECTRUM_OFFER_FIELDS
+    assert set(listed[oid(2)]) == ELECTRUM_OFFER_FIELDS
+    assert listed[oid(2)]['rate'] == 3652 / 104_0000_0000
+    assert listed[oid(2)]['mars_htlc_address'] == listed[oid(2)]['signature'] == ''
+
+
+def test_well_formed_addresses_accepted(relay):
+    for n, address in enumerate((MARS_P2PKH, MARS_P2SH, MARS_P2WPKH, MARS_P2WSH, '')):
+        assert relay.post_offer(offer(oid(n), maker_address=address), MAKER) is True
+    relay.post_offer(offer(oid(9), mars_htlc_address=MARS_P2WSH, mars_htlc_script='ab' * 97),
+                     MAKER)
+
+
+BAD_ACCEPTANCES = {
+    'not an object': ('acceptance', 'must be an object'),
+    'missing taker_pubkey': ({'btc_htlc_address': BTC_P2WSH, 'btc_locktime': 975_238},
+                             'missing field: taker_pubkey'),
+    'missing btc_locktime': ({'taker_pubkey': '03' + 'cc' * 32, 'btc_htlc_address': BTC_P2WSH},
+                             'missing field: btc_locktime'),
+    'taker_pubkey uncompressed': (dict(acceptance(), taker_pubkey='04' + 'cc' * 64),
+                                  'taker_pubkey'),
+    'taker_pubkey a number': (dict(acceptance(), taker_pubkey=3), 'taker_pubkey'),
+    'address not bech32': (dict(acceptance(), btc_htlc_address='bc1qtaker'), 'P2WSH'),
+    'address p2wpkh': (dict(acceptance(), btc_htlc_address=encode_segwit_address(
+        'bc', 0, bytes(20))), 'P2WSH'),
+    'address taproot': (dict(acceptance(), btc_htlc_address=encode_segwit_address(
+        'bc', 1, bytes(32))), 'P2WSH'),
+    'address testnet': (dict(acceptance(), btc_htlc_address=encode_segwit_address(
+        'tb', 0, bytes(32))), 'P2WSH'),
+    'address marscoin': (dict(acceptance(), btc_htlc_address=MARS_P2WSH), 'P2WSH'),
+    'address uppercase': (dict(acceptance(), btc_htlc_address=BTC_P2WSH.upper()), 'P2WSH'),
+    'address a list': (dict(acceptance(), btc_htlc_address=[BTC_P2WSH]), 'P2WSH'),
+    'btc_locktime string': (dict(acceptance(), btc_locktime='975238'), 'must be an integer'),
+    'btc_locktime float': (dict(acceptance(), btc_locktime=975238.5), 'must be an integer'),
+    'btc_locktime zero': (dict(acceptance(), btc_locktime=0), 'out of range'),
+    'btc_locktime huge': (dict(acceptance(), btc_locktime=2 ** 40), 'out of range'),
+    'timestamp NaN': (dict(acceptance(), timestamp=float('nan')), 'timestamp'),
+    'timestamp string': (dict(acceptance(), timestamp='now'), 'timestamp'),
+}
+
+
+@pytest.mark.parametrize('name', list(BAD_ACCEPTANCES))
+def test_malformed_acceptance_refused(relay, name):
+    bad, match = BAD_ACCEPTANCES[name]
+    relay.post_offer(offer(), MAKER)
+    with pytest.raises(SwapRelayError, match=match):
+        relay.accept_offer(oid(1), bad, TAKER)
+    assert relay.get_acceptance(oid(1)) is None
+    assert relay.accept_times == {}
+
+
+def test_acceptance_stored_with_known_fields_only(relay):
+    relay.post_offer(offer(), MAKER)
+    relay.accept_offer(oid(1), dict(acceptance(), note='x' * 5000), TAKER)
+    record = relay.get_acceptance(oid(1))
+    assert set(record) == {'taker_pubkey', 'btc_htlc_address', 'btc_locktime', 'timestamp',
+                           'taker_tag', 'accepted_at'}
+
+
+@pytest.mark.parametrize('bad_id', [None, 5, ['x'], {'a': 1}, 'o1', 'AB' * 8])
+def test_bad_offer_id_in_other_calls(relay, bad_id):
+    relay.post_offer(offer(), MAKER)
+    with pytest.raises(SwapRelayError, match='offer_id'):
+        relay.accept_offer(bad_id, acceptance(), TAKER)
+    with pytest.raises(SwapRelayError, match='offer_id'):
+        relay.cancel_offer(bad_id, MAKER)
+    with pytest.raises(SwapRelayError, match='offer_id'):
+        relay.report_abandoned(bad_id, MAKER)
+    assert relay.get_acceptance(bad_id) is None
+
+
+# ---------------------------------------------------------------- the RPC handlers
+
+class FakePeerManager:
+    def __init__(self, ips=()):
+        self.ips = list(ips)
+
+    def _get_recent_good_peers(self):
+        return [SimpleNamespace(ip_addr=ip, host=ip, ssl_port=50002, tcp_port=50001)
+                for ip in self.ips]
+
+
+def session_for(monkeypatch, relay, host, peers=()):
+    '''An ElectrumX session object with just what the atomicswap handlers use.'''
+    from electrumx.server.session import ElectrumX
+    monkeypatch.setattr(ElectrumX, '_atomicswap_relay', relay)
+    session = object.__new__(ElectrumX)
+    session.logger = logging.getLogger('test_atomicswap')
+    session.remote_address = lambda: SimpleNamespace(host=host)
+    session.peer_mgr = FakePeerManager(peers)
+    session.db = SimpleNamespace(db_height=MARS_HEIGHT)
+    session.session_mgr = SimpleNamespace(watchtower=None)
+    session.gossiped = []
+
+    async def gossip(offer):
+        session.gossiped.append(offer)
+    session._gossip_offer_to_peers = gossip
+    return session
+
+
+def call(coro):
+    async def run_and_settle():
+        result = await coro
+        await asyncio.sleep(0)       # let fire-and-forget tasks run
+        return result
+    return asyncio.run(run_and_settle())
+
+
+MARS_HEIGHT = 3_598_452 - 470
+
+
+def test_rpc_post_refuses_malformed_offer(monkeypatch, relay):
+    session = session_for(monkeypatch, relay, MAKER)
+    for bad in (offer(expires_at='soon'), offer(offer_id=5), 'offer', offer(extra=1, rate=9)):
+        with pytest.raises(RPCError):
+            call(session.atomicswap_post_offer(bad))
+    assert call(session.atomicswap_get_offers()) == []
+    assert session.gossiped == []
+
+
+def test_rpc_gossips_the_checked_copy(monkeypatch, relay):
+    session = session_for(monkeypatch, relay, MAKER)
+    assert call(session.atomicswap_post_offer(offer(extra='dropped'))) is True
+    assert len(session.gossiped) == 1 and set(session.gossiped[0]) == ELECTRUM_OFFER_FIELDS
+
+
+def test_rpc_accept_refuses_malformed_acceptance(monkeypatch, relay):
+    session = session_for(monkeypatch, relay, TAKER)
+    relay.post_offer(offer(), MAKER)
+    for offer_id, bad in ((oid(1), dict(acceptance(), btc_htlc_address='bc1qtaker')),
+                          ([1], acceptance()), (oid(1), None)):
+        with pytest.raises(RPCError):
+            call(session.atomicswap_accept_offer(offer_id, bad))
+    assert call(session.atomicswap_get_acceptance([1])) is None
 
 
 # ---------------------------------------------------------------- configuration
