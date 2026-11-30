@@ -29,6 +29,17 @@ locked at once.
 Every offer and acceptance is checked field by field before it is stored,
 and only the known fields are kept. One malformed entry must never stop
 the relay (or the wallets reading it) from working.
+
+Timelocks are checked against the chain tips (wallets check them too):
+
+* mars_locktime must be a Marscoin block height in (tip, tip + about 1000].
+  nLockTime values from 500,000,000 up are Unix times, which would let a
+  maker refund at once.
+* btc_locktime must be a Bitcoin block height in (tip, tip + 144], and
+  the taker's Bitcoin refund must open well before the maker's Marscoin
+  refund, judged with fast Marscoin and slow Bitcoin blocks as the
+  wallets do. The Bitcoin tip comes from the watchtower's Esplora
+  services; without one, only the absolute checks apply.
 '''
 
 import hashlib
@@ -48,6 +59,17 @@ MAX_MARS_SAT = 50_000_000 * COIN      # far above the Marscoin supply, below 2**
 MAX_BTC_SAT = 21_000_000 * COIN
 MAX_UINT32 = 0xffffffff
 MAX_OFFER_HOURS = 24                  # how far in the future expires_at may be
+LOCKTIME_THRESHOLD = 500_000_000      # nLockTime at or above this is a Unix time
+MAX_MARS_LOCK_BLOCKS = 1000           # about 34 hours of Marscoin blocks
+MAX_BTC_LOCK_BLOCKS = 144             # about a day of Bitcoin blocks
+# The refund order rule the wallets apply (Electrum-Mars safety.py,
+# MarsWallet safety.js), with half their minimum gap to allow for the
+# relay and the wallet seeing slightly different tips.
+MARS_BLOCK_SECONDS = 123
+BTC_BLOCK_SECONDS = 600
+MARS_FAST = 0.5
+BTC_SLOW = 1.25
+MIN_REFUND_GAP_SECONDS = 1800
 # Base58 version bytes: Marscoin's own (50 'M', 52 P2SH) and those in this
 # server's coin definition (0x30, 0x05).
 MARS_BASE58_VERSIONS = (50, 52, 0x30, 0x05)
@@ -174,7 +196,44 @@ def _require(record, fields, what):
             raise SwapRelayError(f'missing field: {field}')
 
 
-def validate_offer(offer, now, max_offer_seconds=MAX_OFFER_HOURS * 3600):
+def check_mars_locktime(value, mars_height, max_blocks=MAX_MARS_LOCK_BLOCKS):
+    '''A Marscoin block height above the tip and at most max_blocks ahead.
+    Without a known tip only the absolute bounds are checked.'''
+    _int(value, 'mars_locktime', 1, MAX_UINT32)
+    if value >= LOCKTIME_THRESHOLD:
+        raise SwapRelayError('mars_locktime must be a block height, not a time')
+    if mars_height is not None and not mars_height < value <= mars_height + max_blocks:
+        raise SwapRelayError(f'mars_locktime must be a Marscoin block height within '
+                             f'{max_blocks} blocks after the current one')
+    return value
+
+
+def check_btc_locktime(value, btc_height, max_blocks=MAX_BTC_LOCK_BLOCKS):
+    '''A Bitcoin block height above the tip and at most max_blocks ahead.
+    Without a known tip only the absolute bounds are checked.'''
+    _int(value, 'btc_locktime', 1, MAX_UINT32)
+    if value >= LOCKTIME_THRESHOLD:
+        raise SwapRelayError('btc_locktime must be a block height, not a time')
+    if btc_height is not None and not btc_height < value <= btc_height + max_blocks:
+        raise SwapRelayError(f'btc_locktime must be a Bitcoin block height within '
+                             f'{max_blocks} blocks after the current one')
+    return value
+
+
+def refund_gap_seconds(mars_locktime, mars_height, btc_locktime, btc_height):
+    '''How long after the taker's Bitcoin refund opens the maker's Marscoin
+    refund opens, assuming fast Marscoin and slow Bitcoin blocks.'''
+    mars_wait = (mars_locktime - mars_height) * MARS_BLOCK_SECONDS * MARS_FAST
+    btc_wait = (btc_locktime - btc_height) * BTC_BLOCK_SECONDS * BTC_SLOW
+    return mars_wait - btc_wait
+
+
+def _height(value):
+    return value if _is_int(value) and value > 0 else None
+
+
+def validate_offer(offer, now, max_offer_seconds=MAX_OFFER_HOURS * 3600, mars_height=None,
+                   max_mars_lock_blocks=MAX_MARS_LOCK_BLOCKS):
     '''Check every field of a posted offer and return a clean copy with
     exactly the fields wallets expect. Unknown fields are dropped.'''
     _require(offer, OFFER_REQUIRED, 'offer')
@@ -203,7 +262,8 @@ def validate_offer(offer, now, max_offer_seconds=MAX_OFFER_HOURS * 3600):
         'mars_htlc_address': _mars_address(offer.get('mars_htlc_address', ''),
                                            'mars_htlc_address', p2wsh_only=True),
         'mars_htlc_script': script,
-        'mars_locktime': _int(offer['mars_locktime'], 'mars_locktime', 1, MAX_UINT32),
+        'mars_locktime': check_mars_locktime(offer['mars_locktime'], _height(mars_height),
+                                             max_mars_lock_blocks),
         'expires_at': _number(offer['expires_at'], 'expires_at',
                               now, now + max_offer_seconds),
         'maker_address': _mars_address(offer.get('maker_address', ''), 'maker_address'),
@@ -219,7 +279,7 @@ def validate_acceptance(acceptance):
         'taker_pubkey': _pubkey(acceptance['taker_pubkey'], 'taker_pubkey'),
         'btc_htlc_address': btc_p2wsh_address(acceptance['btc_htlc_address'],
                                               'btc_htlc_address'),
-        'btc_locktime': _int(acceptance['btc_locktime'], 'btc_locktime', 1, MAX_UINT32),
+        'btc_locktime': check_btc_locktime(acceptance['btc_locktime'], None),
     }
     if 'timestamp' in acceptance:
         clean['timestamp'] = _number(acceptance['timestamp'], 'timestamp', 0, MAX_UINT32)
@@ -229,12 +289,14 @@ def validate_acceptance(acceptance):
 class SwapRelay:
 
     def __init__(self, secret=None, max_open_per_tag=1, max_accepts_per_day=6,
-                 strike_hours=24, max_offer_hours=MAX_OFFER_HOURS, clock=time.time):
+                 strike_hours=24, max_offer_hours=MAX_OFFER_HOURS,
+                 max_mars_lock_blocks=MAX_MARS_LOCK_BLOCKS, clock=time.time):
         self.secret = secret or os.urandom(32)
         self.max_open_per_tag = max_open_per_tag
         self.max_accepts_per_day = max_accepts_per_day
         self.strike_seconds = strike_hours * 3600
         self.max_offer_seconds = max_offer_hours * 3600
+        self.max_mars_lock_blocks = max_mars_lock_blocks
         self.clock = clock
         self.offers = {}        # offer_id -> offer dict
         self.owner = {}         # offer_id -> poster tag, or None if relayed by a peer
@@ -253,6 +315,8 @@ class SwapRelay:
             max_accepts_per_day=_env_int('ATOMICSWAP_MAX_ACCEPTS_PER_DAY', 6),
             strike_hours=_env_int('ATOMICSWAP_BLOCK_HOURS', 24),
             max_offer_hours=_env_int('ATOMICSWAP_MAX_OFFER_HOURS', MAX_OFFER_HOURS),
+            max_mars_lock_blocks=_env_int('ATOMICSWAP_MAX_MARS_LOCK_BLOCKS',
+                                          MAX_MARS_LOCK_BLOCKS),
         )
 
     # ------------------------------------------------------------ identity
@@ -309,11 +373,13 @@ class SwapRelay:
         self._prune()
         return list(self.offers.values())
 
-    def post_offer(self, offer, host=None, from_peer=False):
+    def post_offer(self, offer, host=None, from_peer=False, mars_height=None):
         '''Check and store an offer. Returns True if it is new and should be
-        gossiped. Raises SwapRelayError if any field is unacceptable.'''
+        gossiped. Raises SwapRelayError if any field is unacceptable.
+        mars_height is the current Marscoin tip, if known.'''
         self._prune()
-        offer = validate_offer(offer, self.clock(), self.max_offer_seconds)
+        offer = validate_offer(offer, self.clock(), self.max_offer_seconds, mars_height,
+                               self.max_mars_lock_blocks)
         offer_id = offer['offer_id']
         if offer_id in self.offers:
             # Only the original poster may replace an offer. Relayed copies
@@ -342,7 +408,9 @@ class SwapRelay:
 
     # ------------------------------------------------------------ acceptances
 
-    def accept_offer(self, offer_id, acceptance, host):
+    def accept_offer(self, offer_id, acceptance, host, mars_height=None, btc_height=None):
+        '''Record the first acceptance of an offer. The heights are the
+        current Marscoin and Bitcoin tips, if known.'''
         check_offer_id(offer_id)
         acceptance = validate_acceptance(acceptance)
         self._prune()
@@ -358,6 +426,8 @@ class SwapRelay:
             if same:
                 return True
             raise SwapRelayError('offer already taken')
+        self._check_timelocks(self.offers[offer_id], acceptance,
+                              _height(mars_height), _height(btc_height))
         now = self.clock()
         if self.blocked_until.get(tag, 0) > now:
             raise SwapRelayError('too many abandoned swaps from this connection; '
@@ -376,6 +446,19 @@ class SwapRelay:
         self.accept_owner[offer_id] = self.owner.get(offer_id)
         self.accept_times.setdefault(tag, []).append(now)
         return True
+
+    @staticmethod
+    def _check_timelocks(offer, acceptance, mars_height, btc_height):
+        btc_locktime = check_btc_locktime(acceptance['btc_locktime'], btc_height)
+        mars_locktime = offer['mars_locktime']
+        if mars_height is not None and mars_locktime <= mars_height:
+            raise SwapRelayError("this offer's Marscoin timelock has passed")
+        if mars_height is None or btc_height is None:
+            return
+        if refund_gap_seconds(mars_locktime, mars_height, btc_locktime,
+                              btc_height) < MIN_REFUND_GAP_SECONDS:
+            raise SwapRelayError("this offer's Marscoin refund would open too soon after "
+                                 "your Bitcoin refund; it is not safe to take")
 
     def get_acceptance(self, offer_id):
         self._prune()

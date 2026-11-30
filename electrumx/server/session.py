@@ -1699,6 +1699,22 @@ class ElectrumX(SessionBase):
     def _swap_client(self):
         return str(self.remote_address().host)
 
+    def _swap_mars_height(self):
+        '''The Marscoin tip, for checking swap timelocks.'''
+        return self.db.db_height
+
+    async def _swap_btc_height(self):
+        '''The Bitcoin tip from the watchtower's Esplora services (cached for
+        a minute), or None without a watchtower or an answer.'''
+        watchtower = self.session_mgr.watchtower
+        if watchtower is None:
+            return None
+        try:
+            return await watchtower.recent_btc_tip()
+        except Exception as e:
+            self.logger.info(f'atomicswap: no Bitcoin tip: {e}')
+            return None
+
     async def atomicswap_get_offers(self):
         """Return all active (non-expired) swap offers."""
         return self._swap_relay().get_offers()
@@ -1716,7 +1732,8 @@ class ElectrumX(SessionBase):
         """
         relay = self._swap_relay()
         try:
-            is_new = relay.post_offer(offer, self._swap_client(), from_peer=not _gossip)
+            is_new = relay.post_offer(offer, self._swap_client(), from_peer=not _gossip,
+                                      mars_height=self._swap_mars_height())
         except SwapRelayError as e:
             raise RPCError(BAD_REQUEST, str(e))
         offer_id = offer['offer_id']
@@ -1740,7 +1757,8 @@ class ElectrumX(SessionBase):
 
         Stores the taker's pubkey and BTC HTLC address so the maker's
         wallet can poll and complete the swap setup. The first taker
-        wins; per-client limits apply (see atomicswap.py).
+        wins; per-client limits apply, and the timelocks are checked
+        against the chain tips (see atomicswap.py).
 
         acceptance = {
             'taker_pubkey': hex,
@@ -1749,8 +1767,16 @@ class ElectrumX(SessionBase):
             'timestamp': float,
         }
         """
+        relay = self._swap_relay()
+        btc_height = None
+        if (isinstance(offer_id, str) and offer_id in relay.offers
+                and offer_id not in relay.acceptances):
+            # Only a new acceptance has its timelocks checked.
+            btc_height = await self._swap_btc_height()
         try:
-            self._swap_relay().accept_offer(offer_id, acceptance, self._swap_client())
+            relay.accept_offer(offer_id, acceptance, self._swap_client(),
+                                            mars_height=self._swap_mars_height(),
+                                            btc_height=btc_height)
         except SwapRelayError as e:
             self.logger.info(f'Atomic swap accept refused for {str(offer_id)[:8]}: {e}')
             raise RPCError(BAD_REQUEST, str(e))

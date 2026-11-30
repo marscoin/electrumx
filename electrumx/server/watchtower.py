@@ -684,9 +684,10 @@ class Watchtower:
             self._tip_seen = (tip, self.clock())
         return tip
 
-    async def _btc_tip_for_registration(self):
+    async def recent_btc_tip(self):
         '''A tip no older than a minute, without making a client wait
-        long or letting clients trigger a request each.'''
+        long or letting clients trigger a request each. Also used by the
+        swap relay to check acceptances.'''
         tip, when = self._tip_seen
         if tip is not None and 0 <= self.clock() - when < 60:
             return tip
@@ -826,7 +827,7 @@ class Watchtower:
         self._check_caps(tag, now)
 
         funding_verified = await self._check_mars_funding(core['package']['mars'])
-        btc_tip = await self._btc_tip_for_registration()
+        btc_tip = await self.recent_btc_tip()
         mars_tip = self.mars_height() if self.mars_height else None
 
         # The awaits above let other registrations in; check again.

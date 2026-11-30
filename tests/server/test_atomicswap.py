@@ -9,6 +9,10 @@ from electrumx.lib.hash import Base58
 from electrumx.lib.segwit_addr import encode_segwit_address
 from electrumx.server.atomicswap import DAY, SwapRelay, SwapRelayError
 
+MARS_LOCKTIME = 3_598_452
+MARS_HEIGHT = MARS_LOCKTIME - 470        # an Electrum-Mars offer a few minutes old
+BTC_LOCKTIME = 975_238
+BTC_HEIGHT = BTC_LOCKTIME - 24           # the wallets lock Bitcoin for 24 blocks
 MAKER = '198.51.100.7'
 TAKER = '203.0.113.10'
 OTHER = '203.0.113.99'
@@ -40,7 +44,7 @@ def offer(offer_id=oid(1), expires_in=900, now=1_000_000.0, **extra):
     o = {'offer_id': offer_id, 'mars_amount_sat': 104_0000_0000, 'btc_amount_sat': 3652,
          'maker_pubkey': '02' + 'aa' * 32,
          'payment_hash160': 'bb' * 20, 'mars_htlc_address': '', 'mars_htlc_script': '',
-         'mars_locktime': 3_598_452, 'expires_at': now + expires_in,
+         'mars_locktime': MARS_LOCKTIME, 'expires_at': now + expires_in,
          'maker_address': MARS_P2PKH, 'last_seen': now,
          'signature': ''}
     o.update(extra)
@@ -53,7 +57,7 @@ def offer(offer_id=oid(1), expires_in=900, now=1_000_000.0, **extra):
 
 
 def acceptance(pubkey='03' + 'cc' * 32, address=BTC_P2WSH):
-    return {'taker_pubkey': pubkey, 'btc_htlc_address': address, 'btc_locktime': 975_238,
+    return {'taker_pubkey': pubkey, 'btc_htlc_address': address, 'btc_locktime': BTC_LOCKTIME,
             'timestamp': 1_000_000.0}
 
 
@@ -396,9 +400,10 @@ def test_well_formed_addresses_accepted(relay):
 
 BAD_ACCEPTANCES = {
     'not an object': ('acceptance', 'must be an object'),
-    'missing taker_pubkey': ({'btc_htlc_address': BTC_P2WSH, 'btc_locktime': 975_238},
+    'missing taker_pubkey': ({'btc_htlc_address': BTC_P2WSH, 'btc_locktime': BTC_LOCKTIME},
                              'missing field: taker_pubkey'),
-    'missing btc_locktime': ({'taker_pubkey': '03' + 'cc' * 32, 'btc_htlc_address': BTC_P2WSH},
+    'missing btc_locktime': ({'taker_pubkey': '03' + 'cc' * 32,
+                              'btc_htlc_address': BTC_P2WSH},
                              'missing field: btc_locktime'),
     'taker_pubkey uncompressed': (dict(acceptance(), taker_pubkey='04' + 'cc' * 64),
                                   'taker_pubkey'),
@@ -463,7 +468,17 @@ class FakePeerManager:
                 for ip in self.ips]
 
 
-def session_for(monkeypatch, relay, host, peers=()):
+class FakeWatchtower:
+    def __init__(self, tip):
+        self.tip = tip
+        self.calls = 0
+
+    async def recent_btc_tip(self):
+        self.calls += 1
+        return self.tip
+
+
+def session_for(monkeypatch, relay, host, peers=(), watchtower=None):
     '''An ElectrumX session object with just what the atomicswap handlers use.'''
     from electrumx.server.session import ElectrumX
     monkeypatch.setattr(ElectrumX, '_atomicswap_relay', relay)
@@ -472,7 +487,7 @@ def session_for(monkeypatch, relay, host, peers=()):
     session.remote_address = lambda: SimpleNamespace(host=host)
     session.peer_mgr = FakePeerManager(peers)
     session.db = SimpleNamespace(db_height=MARS_HEIGHT)
-    session.session_mgr = SimpleNamespace(watchtower=None)
+    session.session_mgr = SimpleNamespace(watchtower=watchtower)
     session.gossiped = []
 
     async def gossip(offer):
@@ -488,8 +503,6 @@ def call(coro):
         return result
     return asyncio.run(run_and_settle())
 
-
-MARS_HEIGHT = 3_598_452 - 470
 
 
 def test_rpc_post_refuses_malformed_offer(monkeypatch, relay):
@@ -515,6 +528,147 @@ def test_rpc_accept_refuses_malformed_acceptance(monkeypatch, relay):
         with pytest.raises(RPCError):
             call(session.atomicswap_accept_offer(offer_id, bad))
     assert call(session.atomicswap_get_acceptance([1])) is None
+
+
+# ---------------------------------------------------------------- timelocks (C1)
+
+@pytest.mark.parametrize('locktime', [500_000_000, 500_000_001, 1_700_000_000, 0xffffffff])
+def test_mars_locktime_must_be_a_height_not_a_time(relay, locktime):
+    # nLockTime >= 500,000,000 is a Unix time: long past, so the maker could
+    # refund the moment the taker pays.
+    for height in (MARS_HEIGHT, None):
+        with pytest.raises(SwapRelayError, match='mars_locktime'):
+            relay.post_offer(offer(mars_locktime=locktime), MAKER, mars_height=height)
+        with pytest.raises(SwapRelayError, match='mars_locktime'):
+            relay.post_offer(offer(mars_locktime=locktime), MAKER, from_peer=True,
+                             mars_height=height)
+    assert relay.get_offers() == []
+
+
+@pytest.mark.parametrize('ahead, ok', [(-100, False), (0, False), (1, True), (480, True),
+                                       (1000, True), (1001, False), (100_000, False)])
+def test_mars_locktime_window(relay, ahead, ok):
+    o = offer(mars_locktime=MARS_HEIGHT + ahead)
+    if ok:
+        assert relay.post_offer(o, MAKER, mars_height=MARS_HEIGHT) is True
+    else:
+        with pytest.raises(SwapRelayError, match='within 1000 blocks'):
+            relay.post_offer(o, MAKER, mars_height=MARS_HEIGHT)
+        with pytest.raises(SwapRelayError, match='within 1000 blocks'):
+            relay.post_offer(o, MAKER, from_peer=True, mars_height=MARS_HEIGHT)
+
+
+def test_mars_lock_window_is_configurable(monkeypatch):
+    monkeypatch.setenv('ATOMICSWAP_MAX_MARS_LOCK_BLOCKS', '500')
+    relay = SwapRelay.from_env()
+    with pytest.raises(SwapRelayError, match='within 500 blocks'):
+        relay.post_offer(offer(mars_locktime=MARS_HEIGHT + 501, now=relay.clock()), MAKER,
+                         mars_height=MARS_HEIGHT)
+
+
+def test_replacing_an_offer_rechecks_the_locktime(relay):
+    relay.post_offer(offer(), MAKER, mars_height=MARS_HEIGHT)
+    with pytest.raises(SwapRelayError, match='mars_locktime'):
+        relay.post_offer(offer(btc_amount_sat=4000), MAKER, mars_height=MARS_LOCKTIME)
+
+
+def accept(relay, mars_height=MARS_HEIGHT, btc_height=BTC_HEIGHT, host=TAKER, **changes):
+    return relay.accept_offer(oid(1), dict(acceptance(), **changes), host,
+                              mars_height=mars_height, btc_height=btc_height)
+
+
+@pytest.mark.parametrize('locktime', [500_000_000, 1_700_000_000])
+def test_btc_locktime_must_be_a_height_not_a_time(relay, locktime):
+    relay.post_offer(offer(), MAKER)
+    for btc_height in (BTC_HEIGHT, None):
+        with pytest.raises(SwapRelayError, match='btc_locktime'):
+            accept(relay, btc_height=btc_height, btc_locktime=locktime)
+    assert relay.get_acceptance(oid(1)) is None
+
+
+@pytest.mark.parametrize('ahead, ok', [(-5, False), (0, False), (1, True), (24, True),
+                                       (144, False), (145, False)])
+def test_btc_locktime_window(relay, ahead, ok):
+    # 144 blocks is inside the absolute window, but its refund would open
+    # long after the Marscoin refund: refused by the refund order rule.
+    relay.post_offer(offer(), MAKER)
+    if ok:
+        assert accept(relay, btc_locktime=BTC_HEIGHT + ahead) is True
+    else:
+        with pytest.raises(SwapRelayError):
+            accept(relay, btc_locktime=BTC_HEIGHT + ahead)
+        assert relay.get_acceptance(oid(1)) is None
+
+
+def test_btc_locktime_window_bound(relay):
+    # Checked on its own when the Marscoin tip is unknown (the refund
+    # order rule needs both tips).
+    relay.post_offer(offer(), MAKER)
+    with pytest.raises(SwapRelayError, match='within 144 blocks'):
+        accept(relay, mars_height=None, btc_locktime=BTC_HEIGHT + 145)
+    assert accept(relay, mars_height=None, btc_locktime=BTC_HEIGHT + 144) is True
+
+
+@pytest.mark.parametrize('mars_blocks, ok', [(234, False), (300, False), (350, True),
+                                             (470, True)])
+def test_btc_refund_must_open_well_before_mars_refund(relay, mars_blocks, ok):
+    # 24 slow Bitcoin blocks: 18,000 s. 234 fast Marscoin blocks (older
+    # makers): 14,391 s, so the maker could refund first.
+    relay.post_offer(offer(mars_locktime=MARS_HEIGHT + mars_blocks), MAKER)
+    if ok:
+        assert accept(relay) is True
+    else:
+        with pytest.raises(SwapRelayError, match='too soon'):
+            accept(relay)
+
+
+def test_expired_mars_timelock_cannot_be_accepted(relay):
+    relay.post_offer(offer(), MAKER)
+    with pytest.raises(SwapRelayError, match='timelock has passed'):
+        accept(relay, mars_height=MARS_LOCKTIME, btc_height=None)
+
+
+def test_without_tips_only_absolute_checks_apply(relay):
+    relay.post_offer(offer(mars_locktime=MARS_HEIGHT + 234), MAKER)
+    assert accept(relay, mars_height=None, btc_height=None) is True
+
+
+def test_retry_is_not_rechecked(relay):
+    relay.post_offer(offer(), MAKER)
+    accept(relay)
+    assert accept(relay, mars_height=MARS_HEIGHT + 400) is True
+
+
+def test_rpc_checks_timelocks_against_both_tips(monkeypatch, relay):
+    maker = session_for(monkeypatch, relay, MAKER)
+    with pytest.raises(RPCError, match='mars_locktime'):
+        call(maker.atomicswap_post_offer(offer(mars_locktime=MARS_HEIGHT + 2000)))
+    with pytest.raises(RPCError, match='mars_locktime'):
+        call(maker.atomicswap_post_offer(offer(mars_locktime=1_700_000_000)))
+    call(maker.atomicswap_post_offer(offer(oid(1), mars_locktime=MARS_HEIGHT + 234)))
+    call(maker.atomicswap_post_offer(offer(oid(2))))
+
+    tower = FakeWatchtower(BTC_HEIGHT)
+    taker = session_for(monkeypatch, relay, TAKER, watchtower=tower)
+    with pytest.raises(RPCError, match='too soon'):
+        call(taker.atomicswap_accept_offer(oid(1), acceptance()))
+    with pytest.raises(RPCError, match='btc_locktime'):
+        call(taker.atomicswap_accept_offer(oid(2), dict(acceptance(),
+                                                        btc_locktime=BTC_HEIGHT)))
+    assert call(taker.atomicswap_accept_offer(oid(2), acceptance())) is True
+    calls = tower.calls
+    # No Bitcoin lookup for unknown or taken offers.
+    assert call(taker.atomicswap_accept_offer(oid(2), acceptance())) is True
+    with pytest.raises(RPCError, match='unknown'):
+        call(taker.atomicswap_accept_offer(oid(77), acceptance()))
+    assert tower.calls == calls
+
+    # Without a watchtower there is no Bitcoin tip; the absolute checks remain.
+    other = session_for(monkeypatch, relay, OTHER)
+    with pytest.raises(RPCError, match='btc_locktime'):
+        call(other.atomicswap_accept_offer(oid(1), dict(acceptance(),
+                                                        btc_locktime=1_700_000_000)))
+    assert call(other.atomicswap_accept_offer(oid(1), acceptance())) is True
 
 
 # ---------------------------------------------------------------- configuration
