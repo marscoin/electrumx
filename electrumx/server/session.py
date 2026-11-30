@@ -1799,8 +1799,9 @@ class ElectrumX(SessionBase):
     async def atomicswap_get_acceptance(self, offer_id):
         """Maker polls this to see if their offer was accepted.
 
-        The result includes 'taker_tag', an anonymous per-connection
-        identifier the maker can use for its own limits.
+        The result includes 'taker_tag', an anonymous per-client
+        identifier (IPv6 grouped by /48) the maker can use for its own
+        limits.
         """
         return self._swap_relay().get_acceptance(offer_id)
 
@@ -1839,7 +1840,7 @@ class ElectrumX(SessionBase):
         """
         self.bump_cost(5.0)
         watchtower = self._watchtower()
-        tag = self._swap_relay().tag(self._swap_client())
+        tag = self._swap_relay().limit_tag(self._swap_client())
         try:
             result = await watchtower.register(package, tag)
         except WatchtowerError as e:

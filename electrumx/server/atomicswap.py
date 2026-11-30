@@ -19,10 +19,17 @@ Abuse controls (no wallet changes needed):
   still sees it, and can later report an acceptance that never became a
   funded BTC lockbox. The taker is then blocked from accepting for a while.
 
-Clients are identified by a "tag": a keyed hash of their IP address
-(IPv6 by /64, because addresses within a /64 are trivial to rotate).
+Clients are identified by a "tag": a keyed hash of their IP address.
 Raw IPs are never stored or returned. Unless ATOMICSWAP_TAG_SECRET is
-set, tags change whenever the server restarts.
+set, tags change whenever the server restarts. There are two kinds:
+
+* Ownership (replace, cancel, report) uses the IPv4 address or the IPv6
+  /64, so a neighbour in the same larger IPv6 block can't cancel a
+  maker's offers.
+* Limits (open acceptances, the daily cap, blocks after abandonment, the
+  taker_tag makers see, and the watchtower's per-client caps) count IPv6
+  by /48 (ATOMICSWAP_IPV6_LIMIT_PREFIX). Addresses within a /64 are
+  trivial to rotate, and a host with a /48 holds 65,536 of those.
 
 These limits stop casual abuse. They don't stop someone with many
 addresses, which is why makers should also cap how much inventory can be
@@ -321,13 +328,15 @@ class SwapRelay:
 
     def __init__(self, secret=None, max_open_per_tag=1, max_accepts_per_day=6,
                  strike_hours=24, max_offer_hours=MAX_OFFER_HOURS,
-                 max_mars_lock_blocks=MAX_MARS_LOCK_BLOCKS, clock=time.time):
+                 max_mars_lock_blocks=MAX_MARS_LOCK_BLOCKS, ipv6_limit_prefix=48,
+                 clock=time.time):
         self.secret = secret or os.urandom(32)
         self.max_open_per_tag = max_open_per_tag
         self.max_accepts_per_day = max_accepts_per_day
         self.strike_seconds = strike_hours * 3600
         self.max_offer_seconds = max_offer_hours * 3600
         self.max_mars_lock_blocks = max_mars_lock_blocks
+        self.ipv6_limit_prefix = max(16, min(64, ipv6_limit_prefix))
         self.clock = clock
         self.offers = {}        # offer_id -> offer dict
         self.owner = {}         # offer_id -> poster tag, or None if relayed by a peer
@@ -348,24 +357,33 @@ class SwapRelay:
             max_offer_hours=_env_int('ATOMICSWAP_MAX_OFFER_HOURS', MAX_OFFER_HOURS),
             max_mars_lock_blocks=_env_int('ATOMICSWAP_MAX_MARS_LOCK_BLOCKS',
                                           MAX_MARS_LOCK_BLOCKS),
+            ipv6_limit_prefix=_env_int('ATOMICSWAP_IPV6_LIMIT_PREFIX', 48),
         )
 
     # ------------------------------------------------------------ identity
 
-    def tag(self, host):
-        '''Keyed hash of a client address; IPv6 is grouped by /64.'''
-        try:
-            addr = ip_address(str(host))
-        except ValueError:
+    def _tag(self, host, ipv6_prefix):
+        addr = _normal_ip(host)
+        if addr is None:
             key = b'name:' + str(host).encode()
-        else:
-            if isinstance(addr, IPv6Address) and addr.ipv4_mapped:
-                addr = addr.ipv4_mapped
-            if isinstance(addr, IPv6Address):
+        elif isinstance(addr, IPv6Address):
+            if ipv6_prefix == 64:
                 key = b'v6:' + addr.packed[:8]
             else:
-                key = b'v4:' + addr.packed
+                network = int.from_bytes(addr.packed, 'big') >> (128 - ipv6_prefix)
+                key = f'v6/{ipv6_prefix}:{network:x}'.encode()
+        else:
+            key = b'v4:' + addr.packed
         return hmac.new(self.secret, key, hashlib.sha256).hexdigest()[:32]
+
+    def tag(self, host):
+        '''Ownership tag: keyed hash of a client address; IPv6 by /64.'''
+        return self._tag(host, 64)
+
+    def limit_tag(self, host):
+        '''Tag that limits are counted by: IPv6 by /48 (configurable), so
+        one site can't act as many clients. The same as tag() for IPv4.'''
+        return self._tag(host, self.ipv6_limit_prefix)
 
     # ------------------------------------------------------------ housekeeping
 
@@ -447,7 +465,7 @@ class SwapRelay:
         self._prune()
         if offer_id not in self.offers:
             raise SwapRelayError('unknown or expired offer')
-        tag = self.tag(host)
+        tag = self.limit_tag(host)
         existing = self.acceptances.get(offer_id)
         if existing is not None:
             # A retry of the same acceptance is fine; anything else is a second taker.

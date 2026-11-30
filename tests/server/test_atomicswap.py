@@ -98,6 +98,84 @@ def test_ipv4_mapped_ipv6_matches_ipv4(relay):
     assert relay.tag('::ffff:203.0.113.10') == relay.tag(TAKER)
 
 
+# ---------------------------------------------------------------- IPv6 blocks
+
+SITE_A = '2001:db8:aaaa:1::7'          # two /64s in one /48
+SITE_B = '2001:db8:aaaa:ffff::9'
+ELSEWHERE = '2001:db8:aaab:1::7'       # the next /48
+
+
+def test_limits_count_ipv6_by_slash_48(relay):
+    # A host with a /48 holds 65,536 /64s; it must not get as many clients' limits.
+    assert relay.limit_tag(SITE_A) == relay.limit_tag(SITE_B)
+    assert relay.limit_tag(SITE_A) != relay.limit_tag(ELSEWHERE)
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
+    relay.accept_offer(oid(1), acceptance(), SITE_A)
+    with pytest.raises(SwapRelayError, match='in progress'):
+        relay.accept_offer(oid(2), acceptance(), SITE_B)
+    relay.accept_offer(oid(2), acceptance(), ELSEWHERE)
+    assert relay.get_acceptance(oid(1))['taker_tag'] == relay.limit_tag(SITE_B)
+
+
+def test_daily_limit_and_block_cover_the_slash_48(relay, clock):
+    for i in range(3):
+        relay.post_offer(offer(oid(100 + i)), MAKER)
+        relay.accept_offer(oid(100 + i), acceptance(), f'2001:db8:aaaa:{i}::1')
+        relay.cancel_offer(oid(100 + i), MAKER)
+    relay.post_offer(offer(oid(9)), MAKER)
+    with pytest.raises(SwapRelayError, match='daily limit'):
+        relay.accept_offer(oid(9), acceptance(), SITE_B)
+
+    relay = SwapRelay(secret=b'test', clock=clock)
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.accept_offer(oid(1), acceptance(), SITE_A)
+    relay.report_abandoned(oid(1), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
+    with pytest.raises(SwapRelayError, match='abandoned'):
+        relay.accept_offer(oid(2), acceptance(), SITE_B)
+
+
+def test_ownership_stays_with_the_slash_64(relay):
+    relay.post_offer(offer(), SITE_A)
+    with pytest.raises(SwapRelayError, match='only the client'):
+        relay.cancel_offer(oid(1), SITE_B)
+    relay.post_offer(offer(btc_amount_sat=1), SITE_B)
+    assert relay.get_offers()[0]['btc_amount_sat'] == 3652
+    relay.accept_offer(oid(1), acceptance(), TAKER)
+    with pytest.raises(SwapRelayError, match='only the client'):
+        relay.report_abandoned(oid(1), SITE_B)
+    assert relay.cancel_offer(oid(1), '2001:db8:aaaa:1:ffff::1') is True
+
+
+def test_ipv4_tags_unchanged(relay):
+    assert relay.limit_tag(TAKER) == relay.tag(TAKER)
+    assert relay.limit_tag('::ffff:' + TAKER) == relay.tag(TAKER)
+    assert relay.limit_tag('198.51.100.8') != relay.limit_tag('198.51.100.7')
+
+
+def test_ipv6_limit_prefix_from_env(monkeypatch):
+    monkeypatch.setenv('ATOMICSWAP_IPV6_LIMIT_PREFIX', '56')
+    relay = SwapRelay.from_env()
+    assert relay.limit_tag('2001:db8:aaaa:100::1') == relay.limit_tag('2001:db8:aaaa:1ff::1')
+    assert relay.limit_tag('2001:db8:aaaa:100::1') != relay.limit_tag('2001:db8:aaaa:200::1')
+
+
+def test_watchtower_caps_use_the_limit_tag(monkeypatch, relay):
+    class Tower:
+        tags = []
+
+        async def register(self, package, tag):
+            self.tags.append(tag)
+            return {'watch_id': '00' * 32, 'expires_at': 0}
+    tower = Tower()
+    for host in (SITE_A, SITE_B):
+        session = session_for(monkeypatch, relay, host, watchtower=tower)
+        session.bump_cost = lambda cost: None
+        call(session.atomicswap_watch_register({}))
+    assert tower.tags == [relay.limit_tag(SITE_A)] * 2
+
+
 # ---------------------------------------------------------------- offers
 
 def test_post_and_list(relay):
