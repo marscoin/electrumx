@@ -6,7 +6,8 @@ refund its BTC once the timelock passes. The watchtower does both on the
 wallet's behalf.
 
 At payment time the wallet hands over transactions it has already
-signed: one MARS claim (with 32 zero bytes where the secret belongs) and
+signed: one MARS claim (with 32 zero bytes where the secret belongs; the
+signature does not cover the witness, so a secret of any size fits) and
 up to four BTC refunds at rising fees. Their outputs are fixed by the
 wallet's signatures, so the watchtower can only finish the swap the way
 the wallet intended. It holds no keys and cannot redirect funds.
@@ -14,7 +15,8 @@ the wallet intended. It holds no keys and cannot redirect funds.
 Every minute, for each watch:
 
 * Ask Bitcoin Esplora services whether the BTC lockbox is spent. If the
-  spending transaction carries the secret (checked by hashing it), put
+  spending transaction carries the secret (any witness item up to 520
+  bytes whose hash160 matches: the script does not fix its size), put
   the secret into the MARS claim and broadcast it through our daemon.
 * Otherwise, once the Bitcoin tip reaches the timelock, post the refund
   and step up to the next higher-fee refund about every six blocks.
@@ -52,6 +54,11 @@ BTC_BLOCK_SECONDS = 600
 MARS_BLOCK_SECONDS = 123
 ESPLORA_DEFAULT = ('https://mempool.space/api', 'https://blockstream.info/api')
 ZERO32 = bytes(32)
+# The largest item a script can push or hash. The HTLC does not check the
+# secret's size, so a maker may reveal anything up to this. (Nodes relay
+# P2WSH witness items of at most 80 bytes by default; a claim carrying a
+# longer secret is still built and offered, and the node's reply is shown.)
+MAX_PREIMAGE_BYTES = 520
 
 WATCHING, CLAIMED, REFUNDING = 'watching', 'claimed', 'refunding'
 REFUNDED, EXPIRED, FAILED = 'refunded', 'expired', 'failed'
@@ -302,12 +309,21 @@ def watch_id_for(btc_txid, btc_vout, payment_hash160):
 
 
 def find_preimage(tx, payment_hash160):
-    '''Return a 32-byte witness item of tx whose hash160 matches, or None.'''
+    '''Return a witness item of tx (of any size up to 520 bytes) whose
+    hash160 matches, or None.'''
     for items in tx.witnesses:
         for item in items:
-            if len(item) == 32 and hash160(item) == payment_hash160:
+            if len(item) <= MAX_PREIMAGE_BYTES and hash160(item) == payment_hash160:
                 return item
     return None
+
+
+def _varint(n):
+    if n < 0xfd:
+        return bytes([n])
+    if n <= 0xffff:
+        return b'\xfd' + n.to_bytes(2, 'little')
+    return b'\xfe' + n.to_bytes(4, 'little')
 
 
 # ---------------------------------------------------------------- validation
@@ -453,15 +469,22 @@ def validate_package(package):
 
 
 def build_claim(record, preimage):
-    '''The registered claim with the placeholder replaced by the secret.
-    Refuses unless the secret hashes to the watch's payment hash.'''
-    if len(preimage) != 32 or hash160(preimage).hex() != record['package']['payment_hash160']:
+    '''The registered claim with the placeholder replaced by the secret,
+    which may be of any size up to 520 bytes. Only the witness changes, so
+    the txid stays the same. Refuses unless the secret hashes to the
+    watch's payment hash.'''
+    if (len(preimage) > MAX_PREIMAGE_BYTES
+            or hash160(preimage).hex() != record['package']['payment_hash160']):
         raise ValueError('preimage does not match payment hash')
     raw = bytes.fromhex(record['package']['mars']['claim_tx'])
     offset = record['claim_preimage_offset']
-    if raw[offset:offset + 32] != ZERO32:
+    if raw[offset - 1] != 32 or raw[offset:offset + 32] != ZERO32:
         raise ValueError('claim placeholder not where expected')
-    return (raw[:offset] + preimage + raw[offset + 32:]).hex()
+    claim = raw[:offset - 1] + _varint(len(preimage)) + preimage + raw[offset + 32:]
+    parsed = parse_tx(claim)
+    if parsed.txid != record['claim_txid'] or parsed.witnesses[0][1] != preimage:
+        raise ValueError('claim did not come out as expected')
+    return claim.hex()
 
 
 # ---------------------------------------------------------------- storage

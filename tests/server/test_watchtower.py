@@ -7,7 +7,7 @@ import pytest
 
 from electrumx.server import watchtower as wt
 from electrumx.server.watchtower import (DAY, Watchtower, WatchtowerError, build_claim,
-                                         hash160, parse_htlc_script, parse_tx,
+                                         find_preimage, hash160, parse_htlc_script, parse_tx,
                                          ripemd160_py, validate_package, watch_id_for)
 
 # ---------------------------------------------------------------- reference vector
@@ -106,9 +106,9 @@ REFUND_2 = refund_tx(5800)
 REFUND_3 = refund_tx(5200)
 
 
-def maker_claim(preimage=PREIMAGE, txid=FUND, vout=1):
+def maker_claim(preimage=PREIMAGE, txid=FUND, vout=1, script=BTC_SCRIPT):
     '''What the maker broadcasts on Bitcoin: reveals the preimage.'''
-    witness = [FAKE_SIG, preimage, b'\x01', bytes.fromhex(BTC_SCRIPT)]
+    witness = [FAKE_SIG, preimage, b'\x01', bytes.fromhex(script)]
     return make_tx([(txid, vout, 0xffffffff)], [(6000, P2WPKH)], [witness]).hex()
 
 
@@ -727,6 +727,61 @@ def test_build_claim_refuses_wrong_preimage(tower):
     record = tower.watches[WATCH_ID]
     assert build_claim(record, PREIMAGE) == MARS_CLAIM_REAL
     for wrong in (bytes(32), b'\x01' * 32, PREIMAGE[:31], PREIMAGE + b'\x00'):
+        with pytest.raises(ValueError):
+            build_claim(record, wrong)
+
+
+# ---------------------------------------------------------------- secrets of any size (C2)
+
+def package_for_secret(secret):
+    '''A valid package whose contracts use hash160(secret).'''
+    h160 = hash160(secret).hex()
+    btc_script, mars_script = BTC_SCRIPT.replace(H160, h160), MARS_SCRIPT.replace(H160, h160)
+    claim = make_tx([(FUND, 0, 0xfffffffe)], [(MARS_VALUE - 1000, P2WPKH)],
+                    [[FAKE_SIG, bytes(32), b'\x01', bytes.fromhex(mars_script)]]).hex()
+    return package(payment_hash160=h160, btc__htlc_script=btc_script,
+                   btc__refund_txs=[refund_tx(6000, script=btc_script)],
+                   mars__htlc_script=mars_script, mars__claim_tx=claim)
+
+
+@pytest.mark.parametrize('size', [0, 1, 16, 20, 31, 32, 33, 64, 80, 81, 255, 256, 520])
+def test_secret_of_any_size_is_used(tower, http, mars, size):
+    # The HTLC does not check the secret's size. A maker who claims the
+    # Bitcoin with a 33-byte secret used to leave the taker's MARS unclaimed.
+    secret = bytes((7 * i + 3) % 256 for i in range(size))
+    pkg = package_for_secret(secret)
+    watch_id = register(tower, pkg)['watch_id']
+    http.spend(maker_claim(preimage=secret, script=pkg['btc']['htlc_script']))
+    run(tower.tick())
+    assert len(mars.broadcasts) == 1
+    sent = parse_tx(bytes.fromhex(mars.broadcasts[0]))
+    mars_script = bytes.fromhex(pkg['mars']['htlc_script'])
+    assert sent.witnesses[0] == [FAKE_SIG, secret, b'\x01', mars_script]
+    assert sent.txid == txid_of(pkg['mars']['claim_tx'])
+    status = tower.status(watch_id)
+    assert status['state'] == 'claimed' and status['mars_claim_txid'] == sent.txid
+    assert http.posts == []
+
+
+def test_secret_over_520_bytes_is_ignored():
+    secret = bytes(521)
+    tx = parse_tx(bytes.fromhex(maker_claim(preimage=secret)))
+    assert find_preimage(tx, hash160(secret)) is None
+    assert find_preimage(tx, hash160(secret[:520])) is None
+
+
+def test_build_claim_with_long_secret_survives_restart(db_path, http, mars, clock):
+    secret = bytes(range(200))
+    pkg = package_for_secret(secret)
+    watch_id = register(make_tower(db_path, http, mars, clock), pkg)['watch_id']
+    http.spend(maker_claim(preimage=secret, script=pkg['btc']['htlc_script']))
+    mars.reject = 'temporarily unavailable'
+    tower = make_tower(db_path, http, mars, clock)
+    run(tower.tick())
+    assert tower.status(watch_id)['preimage_seen'] is True
+    record = make_tower(db_path, http, mars, clock).watches[watch_id]
+    assert parse_tx(bytes.fromhex(build_claim(record, secret))).witnesses[0][1] == secret
+    for wrong in (secret[:-1], secret + b'\x00', bytes(521)):
         with pytest.raises(ValueError):
             build_claim(record, wrong)
 
