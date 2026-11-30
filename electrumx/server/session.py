@@ -34,7 +34,8 @@ from electrumx.lib.hash import (HASHX_LEN, Base58Error, hash_to_hex_str,
                                 hex_str_to_hash, sha256)
 from electrumx.lib.merkle import MerkleCache
 from electrumx.lib.text import sessions_lines
-from electrumx.server.atomicswap import SwapRelay, SwapRelayError
+from electrumx.server.atomicswap import (SwapRelay, SwapRelayError, gossip_ssl_context,
+                                         is_peer_address)
 from electrumx.server.daemon import DaemonError
 from electrumx.server.peers import PeerManager
 from electrumx.server.watchtower import (PROTOCOL_VERSION as WATCHTOWER_VERSION,
@@ -1699,6 +1700,31 @@ class ElectrumX(SessionBase):
     def _swap_client(self):
         return str(self.remote_address().host)
 
+    def _swap_from_peer(self):
+        '''True if this connection comes from a recently good peer server.
+        (self.is_peer can't be used: any client can call server.add_peer.)'''
+        try:
+            peers = self.peer_mgr._get_recent_good_peers()
+        except Exception:
+            return False
+        return is_peer_address(self._swap_client(), [peer.ip_addr for peer in peers])
+
+    def _swap_mars_height(self):
+        '''The Marscoin tip, for checking swap timelocks.'''
+        return self.db.db_height
+
+    async def _swap_btc_height(self):
+        '''The Bitcoin tip from the watchtower's Esplora services (cached for
+        a minute), or None without a watchtower or an answer.'''
+        watchtower = self.session_mgr.watchtower
+        if watchtower is None:
+            return None
+        try:
+            return await watchtower.recent_btc_tip()
+        except Exception as e:
+            self.logger.info(f'atomicswap: no Bitcoin tip: {e}')
+            return None
+
     async def atomicswap_get_offers(self):
         """Return all active (non-expired) swap offers."""
         return self._swap_relay().get_offers()
@@ -1706,30 +1732,30 @@ class ElectrumX(SessionBase):
     async def atomicswap_post_offer(self, offer, _gossip=True):
         """Post a new swap offer to the relay.
 
-        If _gossip is True (default), the offer is also pushed to
-        peer servers. Peers call with _gossip=False to prevent
-        infinite propagation loops; those relayed copies never
-        overwrite an existing offer.
-        """
-        if not isinstance(offer, dict):
-            raise RPCError(BAD_REQUEST, 'offer must be a dict')
-        offer_id = offer.get('offer_id')
-        if not offer_id:
-            raise RPCError(BAD_REQUEST, 'offer must have offer_id')
-        required = ['mars_amount_sat', 'btc_amount_sat', 'maker_pubkey',
-                    'payment_hash160', 'expires_at']
-        for field in required:
-            if field not in offer:
-                raise RPCError(BAD_REQUEST, f'missing field: {field}')
+        New offers are pushed to peer servers. Peers relay with
+        _gossip=False to prevent propagation loops; those relayed copies
+        never overwrite an existing offer and belong to nobody. Only a
+        connection from a known peer server's address may do that: from
+        anyone else _gossip is ignored and the offer is theirs.
 
-        is_new = self._swap_relay().post_offer(
-            offer, self._swap_client(), from_peer=not _gossip)
+        Every field is checked (see atomicswap.validate_offer); only the
+        checked copy is stored and gossiped.
+        """
+        from_peer = _gossip is False and self._swap_from_peer()
+        relay = self._swap_relay()
+        try:
+            is_new = relay.post_offer(offer, self._swap_client(), from_peer=from_peer,
+                                      mars_height=self._swap_mars_height())
+        except SwapRelayError as e:
+            raise RPCError(BAD_REQUEST, str(e))
+        offer_id = offer['offer_id']
+        gossip = is_new and not from_peer
         self.logger.info(f'Atomic swap offer posted: {offer_id[:8]} '
-                         f'(gossip={_gossip and is_new})')
+                         f'(from peer={from_peer}, gossip={gossip})')
 
         # Gossip to peers (fire and forget)
-        if _gossip and is_new:
-            asyncio.create_task(self._gossip_offer_to_peers(offer))
+        if gossip and offer_id in relay.offers:
+            asyncio.create_task(self._gossip_offer_to_peers(relay.offers[offer_id]))
         return True
 
     async def atomicswap_cancel_offer(self, offer_id):
@@ -1744,7 +1770,8 @@ class ElectrumX(SessionBase):
 
         Stores the taker's pubkey and BTC HTLC address so the maker's
         wallet can poll and complete the swap setup. The first taker
-        wins; per-client limits apply (see atomicswap.py).
+        wins; per-client limits apply, and the timelocks are checked
+        against the chain tips (see atomicswap.py).
 
         acceptance = {
             'taker_pubkey': hex,
@@ -1753,16 +1780,17 @@ class ElectrumX(SessionBase):
             'timestamp': float,
         }
         """
-        if not isinstance(acceptance, dict):
-            raise RPCError(BAD_REQUEST, 'acceptance must be a dict')
-        required = ['taker_pubkey', 'btc_htlc_address']
-        for field in required:
-            if field not in acceptance:
-                raise RPCError(BAD_REQUEST, f'missing field: {field}')
+        relay = self._swap_relay()
+        btc_height = None
+        if (isinstance(offer_id, str) and offer_id in relay.offers
+                and offer_id not in relay.acceptances):
+            # Only a new acceptance has its timelocks checked.
+            btc_height = await self._swap_btc_height()
         try:
-            self._swap_relay().accept_offer(offer_id, acceptance, self._swap_client())
+            relay.accept_offer(offer_id, acceptance, self._swap_client(),
+                               mars_height=self._swap_mars_height(), btc_height=btc_height)
         except SwapRelayError as e:
-            self.logger.info(f'Atomic swap accept refused for {offer_id[:8]}: {e}')
+            self.logger.info(f'Atomic swap accept refused for {str(offer_id)[:8]}: {e}')
             raise RPCError(BAD_REQUEST, str(e))
         self.logger.info(f'Atomic swap offer accepted: {offer_id[:8]}')
         return True
@@ -1770,8 +1798,9 @@ class ElectrumX(SessionBase):
     async def atomicswap_get_acceptance(self, offer_id):
         """Maker polls this to see if their offer was accepted.
 
-        The result includes 'taker_tag', an anonymous per-connection
-        identifier the maker can use for its own limits.
+        The result includes 'taker_tag', an anonymous per-client
+        identifier (IPv6 grouped by /48) the maker can use for its own
+        limits.
         """
         return self._swap_relay().get_acceptance(offer_id)
 
@@ -1810,7 +1839,7 @@ class ElectrumX(SessionBase):
         """
         self.bump_cost(5.0)
         watchtower = self._watchtower()
-        tag = self._swap_relay().tag(self._swap_client())
+        tag = self._swap_relay().limit_tag(self._swap_client())
         try:
             result = await watchtower.register(package, tag)
         except WatchtowerError as e:
@@ -1838,26 +1867,23 @@ class ElectrumX(SessionBase):
         for peer in peers:
             try:
                 await self._push_offer_to_peer(peer, offer)
+            except ssl.SSLError as e:
+                self.logger.info(f'atomicswap gossip to {peer.host}: TLS failed: {e}')
             except Exception as e:
                 self.logger.debug(
                     f'atomicswap gossip to {peer.host}: {e}')
 
     async def _push_offer_to_peer(self, peer, offer):
-        """Send a single offer to a specific peer via SSL JSON-RPC."""
-        import ssl as _ssl
+        """Send a single offer to a specific peer over TLS JSON-RPC.
+
+        The peer's certificate and host name are verified. Peers without
+        a TLS port are skipped rather than sent offers in the clear.
+        """
         import json as _json
-        # Find an SSL port
-        port = peer.ssl_port if peer.ssl_port else peer.tcp_port
+        port = peer.ssl_port
         if not port:
             return
-        use_ssl = peer.ssl_port is not None
-
-        ctx = None
-        if use_ssl:
-            ctx = _ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = _ssl.CERT_NONE
-
+        ctx = gossip_ssl_context(os.environ.get('ATOMICSWAP_GOSSIP_CAFILE'))
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(peer.host, port, ssl=ctx),
             timeout=10)

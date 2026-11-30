@@ -7,7 +7,7 @@ import pytest
 
 from electrumx.server import watchtower as wt
 from electrumx.server.watchtower import (DAY, Watchtower, WatchtowerError, build_claim,
-                                         hash160, parse_htlc_script, parse_tx,
+                                         find_preimage, hash160, parse_htlc_script, parse_tx,
                                          ripemd160_py, validate_package, watch_id_for)
 
 # ---------------------------------------------------------------- reference vector
@@ -106,9 +106,9 @@ REFUND_2 = refund_tx(5800)
 REFUND_3 = refund_tx(5200)
 
 
-def maker_claim(preimage=PREIMAGE, txid=FUND, vout=1):
+def maker_claim(preimage=PREIMAGE, txid=FUND, vout=1, script=BTC_SCRIPT):
     '''What the maker broadcasts on Bitcoin: reveals the preimage.'''
-    witness = [FAKE_SIG, preimage, b'\x01', bytes.fromhex(BTC_SCRIPT)]
+    witness = [FAKE_SIG, preimage, b'\x01', bytes.fromhex(script)]
     return make_tx([(txid, vout, 0xffffffff)], [(6000, P2WPKH)], [witness]).hex()
 
 
@@ -144,12 +144,23 @@ def other_package(n):
                    btc__refund_txs=[refund_tx(6000, txid=txid), refund_tx(5500, txid=txid)])
 
 
-WATCH_ID = watch_id_for(FUND, 1, H160)
+WATCH_ID = validate_package(package())['watch_id']
 
 # The vector's funding txid (11..11) cannot be the hash of a real
-# transaction, so funding checks use a swap whose MARS lockbox is real.
+# transaction, so funding checks use swaps whose lockboxes are real.
 MARS_FUNDING = mars_funding_tx()
 MARS_FUND = txid_of(MARS_FUNDING)
+
+
+def btc_funding_tx(script=BTC_SCRIPT, value=BTC_VALUE):
+    '''Pays the Bitcoin contract at output 1, as the package says.'''
+    spk = b'\x00\x20' + hashlib.sha256(bytes.fromhex(script)).digest()
+    return make_tx([('33' * 32, 0, 0xffffffff)], [(50_000, P2WPKH), (value, spk)],
+                   [[FAKE_SIG, b'\x02' * 33]]).hex()
+
+
+BTC_FUNDING = btc_funding_tx()
+BTC_FUND = txid_of(BTC_FUNDING)
 
 
 def claim_tx(txid=None, vout=0, value=MARS_VALUE - 1000, witness=None):
@@ -159,6 +170,13 @@ def claim_tx(txid=None, vout=0, value=MARS_VALUE - 1000, witness=None):
 
 def funded_package(**changes):
     return package(mars__funding_txid=MARS_FUND, mars__claim_tx=claim_tx(), **changes)
+
+
+def fully_funded_package(refunds=(6000, 5500), **changes):
+    '''Both lockboxes real: MARS known to the node, Bitcoin to Esplora.'''
+    changes.setdefault('btc__funding_txid', BTC_FUND)
+    changes.setdefault('btc__refund_txs', [refund_tx(v, txid=BTC_FUND) for v in refunds])
+    return funded_package(**changes)
 
 
 # ---------------------------------------------------------------- fakes
@@ -177,7 +195,7 @@ class FakeHTTP:
     def __init__(self):
         self.tip = {MEMPOOL: BTC_TIP, BLOCKSTREAM: BTC_TIP}
         self.outspend = {}       # (base, txid, vout) -> dict; default unspent
-        self.hex = {}            # (base, txid) -> text
+        self.hex = {(base, BTC_FUND): BTC_FUNDING for base in (MEMPOOL, BLOCKSTREAM)}
         self.posts = []          # (base, body)
         self.post_reply = None   # (base, body) -> (status, text)
         self.gets = []
@@ -248,6 +266,10 @@ def run(coro):
 
 
 def make_tower(path, http, mars, clock, **kwargs):
+    # Most tests use the reference vector, whose funding txids can't be
+    # real transactions, so they run with WATCHTOWER_STRICT_FUNDING=0.
+    # Strict funding, the default, has tests of its own.
+    kwargs.setdefault('strict_funding', False)
     return Watchtower(db_path=path, http=http, broadcast_mars=mars.broadcast,
                       mars_raw_tx=mars.raw_tx, mars_confirmations=mars.confs,
                       mars_height=lambda: mars.height, clock=clock, **kwargs)
@@ -341,9 +363,14 @@ def test_parse_tx_rejects_garbage(raw):
         parse_tx(raw)
 
 
-def test_watch_id():
-    expected = hashlib.sha256(f'{FUND}:1:{H160}'.encode()).hexdigest()
-    assert WATCH_ID == expected
+def test_watch_id_is_the_hash_of_the_whole_package():
+    canonical = validate_package(package())['package']
+    text = json.dumps(canonical, sort_keys=True, separators=(',', ':'))
+    assert WATCH_ID == watch_id_for(canonical) == hashlib.sha256(text.encode()).hexdigest()
+    # Any difference, even one refund, is a different watch.
+    assert validate_package(package(btc__refund_txs=[BTC_REFUND]))['watch_id'] != WATCH_ID
+    # The old id could be computed by anyone from the funding output and hash.
+    assert WATCH_ID != hashlib.sha256(f'{FUND}:1:{H160}'.encode()).hexdigest()
 
 
 # ---------------------------------------------------------------- registration
@@ -363,9 +390,12 @@ def test_valid_package_accepted(tower, clock):
     assert tower.watches[WATCH_ID]['funding_verified'] is False
 
 
-def test_mars_funding_verified_against_the_node(tower):
-    assert register(tower, funded_package())['watch_id'] == WATCH_ID
-    assert tower.watches[WATCH_ID]['funding_verified'] is True
+def test_funding_verified_on_both_chains(tower):
+    watch_id = register(tower, fully_funded_package())['watch_id']
+    assert tower.watches[watch_id]['funding_verified'] is True
+    # Only the MARS side seen: not verified (allowed with strict funding off).
+    watch_id = register(tower, funded_package())['watch_id']
+    assert tower.watches[watch_id]['funding_verified'] is False
 
 
 def test_status_unknown_is_none(tower):
@@ -381,7 +411,8 @@ def test_uppercase_hex_is_the_same_package(tower):
 
 
 def test_single_refund_accepted(tower):
-    assert register(tower, package(btc__refund_txs=[BTC_REFUND]))['watch_id'] == WATCH_ID
+    pkg = package(btc__refund_txs=[BTC_REFUND])
+    assert register(tower, pkg)['watch_id'] == validate_package(pkg)['watch_id']
 
 
 def other_hash_script(script):
@@ -508,14 +539,13 @@ def test_idempotent_reregister(tower, clock):
         assert register(tower, tag='someone-else') == first
 
 
-def test_conflicting_reregister_refused(tower):
+def test_different_package_for_the_same_swap_is_its_own_watch(tower):
     register(tower)
-    with pytest.raises(WatchtowerError, match='different package'):
-        register(tower, package(btc__refund_txs=[BTC_REFUND]))
+    other = register(tower, package(btc__refund_txs=[BTC_REFUND]))['watch_id']
     different_claim = make_tx([(FUND, 0, 0xfffffffe)], [(MARS_VALUE - 5000, P2WPKH)],
                               [[FAKE_SIG, bytes(32), b'\x01', bytes.fromhex(MARS_SCRIPT)]]).hex()
-    with pytest.raises(WatchtowerError, match='different package'):
-        register(tower, package(mars__claim_tx=different_claim))
+    third = register(tower, package(mars__claim_tx=different_claim))['watch_id']
+    assert len({WATCH_ID, other, third}) == 3
     assert tower.watches[WATCH_ID]['package']['mars']['claim_tx'] == MARS_CLAIM
 
 
@@ -538,8 +568,8 @@ def test_mars_funding_mismatch_rejected(tower, mars):
 def test_mars_funding_lookup_is_advisory_when_it_cannot_answer(db_path, http, mars, clock):
     tower = make_tower(db_path, http, mars, clock)
     mars.txs = {}
-    assert register(tower, funded_package())['watch_id'] == WATCH_ID
-    assert tower.watches[WATCH_ID]['funding_verified'] is False
+    watch_id = register(tower, fully_funded_package())['watch_id']
+    assert tower.watches[watch_id]['funding_verified'] is False
 
     mars.lookup_error = RuntimeError('daemon down')
     assert register(tower, other_package(0x44))['watch_id'] in tower.watches
@@ -552,7 +582,97 @@ def test_mars_funding_lookup_is_advisory_when_it_cannot_answer(db_path, http, ma
 def test_strict_funding_rejects_unknown_tx(db_path, http, mars, clock):
     tower = make_tower(db_path, http, mars, clock, strict_funding=True)
     mars.txs = {}
-    refused(tower, funded_package(), 'not known')
+    refused(tower, fully_funded_package(), 'not known')
+
+
+# ---------------------------------------------------------------- decoys and funding (M5)
+
+@pytest.fixture
+def strict_tower(db_path, http, mars, clock):
+    return make_tower(db_path, http, mars, clock, strict_funding=True)
+
+
+def test_strict_funding_is_the_default(monkeypatch, tmp_path, db_path, http, mars, clock):
+    tower = Watchtower(db_path=db_path, http=http, broadcast_mars=mars.broadcast,
+                       mars_raw_tx=mars.raw_tx, mars_height=lambda: mars.height, clock=clock)
+    assert tower.strict_funding is True
+    refused(tower, package(), 'not known')
+    monkeypatch.delenv('WATCHTOWER_STRICT_FUNDING', raising=False)
+    assert Watchtower.from_env(str(tmp_path), http=FakeHTTP()).strict_funding is True
+    monkeypatch.setenv('WATCHTOWER_STRICT_FUNDING', '0')
+    assert Watchtower.from_env(str(tmp_path), http=FakeHTTP()).strict_funding is False
+
+
+def test_decoy_registered_first_does_not_block_the_swap(strict_tower, http, mars):
+    # Anyone can rebuild both contracts from the relay's public offer and
+    # acceptance. A package for them with junk refunds used to take the
+    # swap's only slot, keyed by the Bitcoin funding output and the hash.
+    decoy = fully_funded_package(btc__refund_txs=[refund_tx(
+        6000, txid=BTC_FUND, witness=[b'\x30' + bytes(70), b'', bytes.fromhex(BTC_SCRIPT)])])
+    decoy_id = register(strict_tower, decoy, tag='attacker')['watch_id']
+    real = fully_funded_package()
+    real_id = register(strict_tower, real, tag='wallet')['watch_id']
+    assert real_id != decoy_id
+    assert strict_tower.status(real_id)['state'] == 'watching'
+    # The real watch finishes the swap.
+    http.spend(maker_claim(txid=BTC_FUND), txid=BTC_FUND)
+    run(strict_tower.tick())
+    assert strict_tower.status(real_id)['state'] == 'claimed'
+    assert parse_tx(bytes.fromhex(mars.broadcasts[0])).witnesses[0][1] == PREIMAGE
+
+
+def test_bitcoin_contract_checked_against_its_funding_output(tower, http):
+    # Even with strict funding off, a funding output that is seen and
+    # differs is refused.
+    other_script = BTC_SCRIPT.replace('0386e10e', '0387e10e')       # another locktime
+    for funding in (btc_funding_tx(script=other_script), btc_funding_tx(value=BTC_VALUE + 1)):
+        txid = txid_of(funding)
+        http.hex[(MEMPOOL, txid)] = funding
+        refused(tower, fully_funded_package(
+            btc__funding_txid=txid, btc__refund_txs=[refund_tx(6000, txid=txid)]),
+            'Bitcoin funding output does not match')
+    refused(tower, fully_funded_package(
+        btc__funding_vout=2, btc__refund_txs=[refund_tx(6000, txid=BTC_FUND, vout=2)]),
+        'Bitcoin funding output does not match')
+
+
+def test_bitcoin_funding_must_be_seen_when_strict(strict_tower, http):
+    for base in (MEMPOOL, BLOCKSTREAM):
+        del http.hex[(base, BTC_FUND)]
+    refused(strict_tower, fully_funded_package(), 'Bitcoin lockbox')
+    # A service serving bytes that don't hash to the txid proves nothing.
+    http.hex[(MEMPOOL, BTC_FUND)] = btc_funding_tx(value=1)
+    refused(strict_tower, fully_funded_package(), 'Bitcoin lockbox')
+    # One honest service is enough.
+    http.hex[(BLOCKSTREAM, BTC_FUND)] = BTC_FUNDING
+    assert register(strict_tower, fully_funded_package())['watch_id'] in strict_tower.watches
+
+
+def test_strict_refuses_when_mars_cannot_be_checked(strict_tower, mars):
+    mars.lookup_error = RuntimeError('daemon down')
+    refused(strict_tower, fully_funded_package(), 'could not check the MARS lockbox')
+    mars.lookup_error = None
+    mars.txs = {MARS_FUND: 'not hex at all'}
+    refused(strict_tower, fully_funded_package(), 'could not read')
+    mars.txs = {MARS_FUND: MARS_FUNDING}
+    watch_id = register(strict_tower, fully_funded_package())['watch_id']
+    assert strict_tower.watches[watch_id]['funding_verified'] is True
+
+
+def test_watches_stored_under_old_ids_keep_them(db_path, http, mars, clock):
+    tower = make_tower(db_path, http, mars, clock)
+    register(tower)
+    old_id = hashlib.sha256(f'{FUND}:1:{H160}'.encode()).hexdigest()
+    record = dict(tower.watches.pop(WATCH_ID), watch_id=old_id)
+    tower.store.delete(WATCH_ID)
+    tower.store.save(record)
+    tower.store.close()
+
+    reloaded = make_tower(db_path, http, mars, clock)
+    assert reloaded.status(old_id)['state'] == 'watching'
+    # Registering the same package again finds it rather than adding a twin.
+    assert register(reloaded)['watch_id'] == old_id
+    assert list(reloaded.watches) == [old_id]
 
 
 def test_timelock_too_far_away_rejected(tower, http, mars, clock):
@@ -727,6 +847,61 @@ def test_build_claim_refuses_wrong_preimage(tower):
     record = tower.watches[WATCH_ID]
     assert build_claim(record, PREIMAGE) == MARS_CLAIM_REAL
     for wrong in (bytes(32), b'\x01' * 32, PREIMAGE[:31], PREIMAGE + b'\x00'):
+        with pytest.raises(ValueError):
+            build_claim(record, wrong)
+
+
+# ---------------------------------------------------------------- secrets of any size (C2)
+
+def package_for_secret(secret):
+    '''A valid package whose contracts use hash160(secret).'''
+    h160 = hash160(secret).hex()
+    btc_script, mars_script = BTC_SCRIPT.replace(H160, h160), MARS_SCRIPT.replace(H160, h160)
+    claim = make_tx([(FUND, 0, 0xfffffffe)], [(MARS_VALUE - 1000, P2WPKH)],
+                    [[FAKE_SIG, bytes(32), b'\x01', bytes.fromhex(mars_script)]]).hex()
+    return package(payment_hash160=h160, btc__htlc_script=btc_script,
+                   btc__refund_txs=[refund_tx(6000, script=btc_script)],
+                   mars__htlc_script=mars_script, mars__claim_tx=claim)
+
+
+@pytest.mark.parametrize('size', [0, 1, 16, 20, 31, 32, 33, 64, 80, 81, 255, 256, 520])
+def test_secret_of_any_size_is_used(tower, http, mars, size):
+    # The HTLC does not check the secret's size. A maker who claims the
+    # Bitcoin with a 33-byte secret used to leave the taker's MARS unclaimed.
+    secret = bytes((7 * i + 3) % 256 for i in range(size))
+    pkg = package_for_secret(secret)
+    watch_id = register(tower, pkg)['watch_id']
+    http.spend(maker_claim(preimage=secret, script=pkg['btc']['htlc_script']))
+    run(tower.tick())
+    assert len(mars.broadcasts) == 1
+    sent = parse_tx(bytes.fromhex(mars.broadcasts[0]))
+    mars_script = bytes.fromhex(pkg['mars']['htlc_script'])
+    assert sent.witnesses[0] == [FAKE_SIG, secret, b'\x01', mars_script]
+    assert sent.txid == txid_of(pkg['mars']['claim_tx'])
+    status = tower.status(watch_id)
+    assert status['state'] == 'claimed' and status['mars_claim_txid'] == sent.txid
+    assert http.posts == []
+
+
+def test_secret_over_520_bytes_is_ignored():
+    secret = bytes(521)
+    tx = parse_tx(bytes.fromhex(maker_claim(preimage=secret)))
+    assert find_preimage(tx, hash160(secret)) is None
+    assert find_preimage(tx, hash160(secret[:520])) is None
+
+
+def test_build_claim_with_long_secret_survives_restart(db_path, http, mars, clock):
+    secret = bytes(range(200))
+    pkg = package_for_secret(secret)
+    watch_id = register(make_tower(db_path, http, mars, clock), pkg)['watch_id']
+    http.spend(maker_claim(preimage=secret, script=pkg['btc']['htlc_script']))
+    mars.reject = 'temporarily unavailable'
+    tower = make_tower(db_path, http, mars, clock)
+    run(tower.tick())
+    assert tower.status(watch_id)['preimage_seen'] is True
+    record = make_tower(db_path, http, mars, clock).watches[watch_id]
+    assert parse_tx(bytes.fromhex(build_claim(record, secret))).witnesses[0][1] == secret
+    for wrong in (secret[:-1], secret + b'\x00', bytes(521)):
         with pytest.raises(ValueError):
             build_claim(record, wrong)
 
@@ -1139,7 +1314,7 @@ def test_one_bad_watch_does_not_stop_the_others(tower, http, mars):
     bad = other_package(0x40)
     register(tower, bad)
     register(tower)
-    bad_id = watch_id_for('40' * 32, 1, H160)
+    bad_id = validate_package(bad)['watch_id']
     assert list(tower.watches) == [bad_id, WATCH_ID]
 
     http.fail.add('40' * 32)                      # its HTTP lookups blow up
