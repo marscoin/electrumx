@@ -259,7 +259,7 @@ def validate_offer(offer, now, max_offer_seconds=MAX_OFFER_HOURS * 3600, mars_he
     if (not isinstance(script, str) or len(script) > 512 or len(script) % 2
             or not _HEX.fullmatch(script)):
         raise SwapRelayError('mars_htlc_script must be lowercase hex')
-    signature = offer.get('signature', '')
+    signature = offer.get('signature') or ''
     if not isinstance(signature, str) or not _SIGNATURE.fullmatch(signature):
         raise SwapRelayError('signature is not valid')
     return {
@@ -276,7 +276,7 @@ def validate_offer(offer, now, max_offer_seconds=MAX_OFFER_HOURS * 3600, mars_he
                                              max_mars_lock_blocks),
         'expires_at': _number(offer['expires_at'], 'expires_at',
                               now, now + max_offer_seconds),
-        'maker_address': _mars_address(offer.get('maker_address', ''), 'maker_address'),
+        'maker_address': _mars_address(offer.get('maker_address') or '', 'maker_address'),
         'last_seen': _number(offer.get('last_seen', 0), 'last_seen', 0, MAX_UINT32),
         'signature': signature,
     }
@@ -469,7 +469,7 @@ class SwapRelay:
         existing = self.acceptances.get(offer_id)
         if existing is not None:
             # A retry of the same acceptance is fine; anything else is a second taker.
-            same = (existing['taker_tag'] == tag
+            same = (existing.get('taker_tag') == tag
                     and existing.get('taker_pubkey') == acceptance.get('taker_pubkey')
                     and existing.get('btc_htlc_address') == acceptance.get('btc_htlc_address'))
             if same:
@@ -482,7 +482,7 @@ class SwapRelay:
             raise SwapRelayError('too many abandoned swaps from this connection; '
                                  'try again later')
         open_count = sum(1 for k, a in self.acceptances.items()
-                         if a['taker_tag'] == tag and k in self.offers)
+                         if a.get('taker_tag') == tag and k in self.offers)
         if open_count >= self.max_open_per_tag:
             raise SwapRelayError('you already have a swap in progress; '
                                  'finish it before accepting another')
@@ -527,5 +527,6 @@ class SwapRelay:
             raise SwapRelayError('only the client that posted an offer can report it')
         acceptance = self.acceptances.pop(offer_id)
         self.accept_owner.pop(offer_id, None)
-        self.blocked_until[acceptance['taker_tag']] = self.clock() + self.strike_seconds
+        if acceptance.get('taker_tag') is not None:
+            self.blocked_until[acceptance['taker_tag']] = self.clock() + self.strike_seconds
         return True

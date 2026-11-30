@@ -1788,8 +1788,7 @@ class ElectrumX(SessionBase):
             btc_height = await self._swap_btc_height()
         try:
             relay.accept_offer(offer_id, acceptance, self._swap_client(),
-                                            mars_height=self._swap_mars_height(),
-                                            btc_height=btc_height)
+                               mars_height=self._swap_mars_height(), btc_height=btc_height)
         except SwapRelayError as e:
             self.logger.info(f'Atomic swap accept refused for {str(offer_id)[:8]}: {e}')
             raise RPCError(BAD_REQUEST, str(e))

@@ -439,6 +439,21 @@ def test_bad_expiry_cannot_stop_the_relay(relay):
     assert relay.get_acceptance(oid(2))['taker_pubkey'] == acceptance()['taker_pubkey']
 
 
+def test_null_informational_fields_read_as_empty(relay):
+    relay.post_offer(offer(maker_address=None, signature=None), MAKER)
+    listed = relay.get_offers()[0]
+    assert listed['maker_address'] == listed['signature'] == ''
+
+
+def test_acceptance_without_tag_does_not_break_limits(relay):
+    relay.post_offer(offer(oid(1)), MAKER)
+    relay.post_offer(offer(oid(2)), MAKER)
+    relay.acceptances[oid(1)] = {'accepted_at': relay.clock()}
+    relay.accept_owner[oid(1)] = relay.tag(MAKER)
+    relay.accept_offer(oid(2), acceptance(), TAKER)
+    assert relay.report_abandoned(oid(1), MAKER) is True
+
+
 def test_prune_survives_bad_stored_data(relay, clock):
     relay.post_offer(offer(oid(1)), MAKER)
     relay.offers[oid(2)] = {'offer_id': oid(2), 'expires_at': 'soon'}
