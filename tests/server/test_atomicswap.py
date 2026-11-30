@@ -7,7 +7,7 @@ from aiorpcx import RPCError
 
 from electrumx.lib.hash import Base58
 from electrumx.lib.segwit_addr import encode_segwit_address
-from electrumx.server.atomicswap import DAY, SwapRelay, SwapRelayError
+from electrumx.server.atomicswap import DAY, SwapRelay, SwapRelayError, is_peer_address
 
 MARS_LOCKTIME = 3_598_452
 MARS_HEIGHT = MARS_LOCKTIME - 470        # an Electrum-Mars offer a few minutes old
@@ -669,6 +669,68 @@ def test_rpc_checks_timelocks_against_both_tips(monkeypatch, relay):
         call(other.atomicswap_accept_offer(oid(1), dict(acceptance(),
                                                         btc_locktime=1_700_000_000)))
     assert call(other.atomicswap_accept_offer(oid(1), acceptance())) is True
+
+
+# ---------------------------------------------------------------- peer gossip flag
+
+PEER = '192.0.2.44'
+
+
+def test_client_cannot_pose_as_a_peer(monkeypatch, relay):
+    # A client asking not to be gossiped used to get an offer nobody could
+    # cancel. Now _gossip is ignored unless the connection is a peer server.
+    session = session_for(monkeypatch, relay, MAKER, peers=[PEER])
+    assert call(session.atomicswap_post_offer(offer(), False)) is True
+    assert [o['offer_id'] for o in session.gossiped] == [oid(1)]
+    with pytest.raises(SwapRelayError, match='only the client'):
+        relay.cancel_offer(oid(1), OTHER)
+    assert call(session.atomicswap_cancel_offer(oid(1))) is True
+    assert relay.get_offers() == []
+
+
+def test_client_cannot_overwrite_with_the_peer_flag(monkeypatch, relay):
+    relay.post_offer(offer(), MAKER)
+    session = session_for(monkeypatch, relay, OTHER, peers=[PEER])
+    call(session.atomicswap_post_offer(offer(btc_amount_sat=1), False))
+    assert relay.get_offers()[0]['btc_amount_sat'] == 3652
+
+
+@pytest.mark.parametrize('host', [PEER, '::ffff:' + PEER])
+def test_peer_server_copy_is_relayed_not_owned(monkeypatch, relay, host):
+    session = session_for(monkeypatch, relay, host, peers=[PEER])
+    assert call(session.atomicswap_post_offer(offer(), False)) is True
+    assert session.gossiped == []
+    assert relay.owner[oid(1)] is None
+    with pytest.raises(RPCError, match='only the client'):
+        call(session.atomicswap_cancel_offer(oid(1)))
+
+
+def test_peer_posting_normally_is_an_ordinary_poster(monkeypatch, relay):
+    session = session_for(monkeypatch, relay, PEER, peers=[PEER])
+    call(session.atomicswap_post_offer(offer()))
+    assert len(session.gossiped) == 1
+    assert relay.owner[oid(1)] == relay.tag(PEER)
+
+
+def test_peer_lookup_failure_means_not_a_peer(monkeypatch, relay):
+    session = session_for(monkeypatch, relay, PEER)
+
+    def broken():
+        raise RuntimeError('peer manager not ready')
+    session.peer_mgr._get_recent_good_peers = broken
+    call(session.atomicswap_post_offer(offer(), False))
+    assert relay.owner[oid(1)] == relay.tag(PEER)
+
+
+def test_is_peer_address():
+    assert is_peer_address(PEER, ['198.51.100.1', PEER])
+    assert is_peer_address('::ffff:' + PEER, [PEER])
+    assert is_peer_address(PEER, ['::ffff:' + PEER])
+    assert is_peer_address('2001:db8::1', ['2001:db8:0:0::1'])
+    assert not is_peer_address(PEER, [])
+    assert not is_peer_address(PEER, [None, 'example.org', '192.0.2.45'])
+    assert not is_peer_address('example.org', ['example.org'])
+    assert not is_peer_address(None, [PEER])
 
 
 # ---------------------------------------------------------------- configuration

@@ -34,7 +34,7 @@ from electrumx.lib.hash import (HASHX_LEN, Base58Error, hash_to_hex_str,
                                 hex_str_to_hash, sha256)
 from electrumx.lib.merkle import MerkleCache
 from electrumx.lib.text import sessions_lines
-from electrumx.server.atomicswap import SwapRelay, SwapRelayError
+from electrumx.server.atomicswap import SwapRelay, SwapRelayError, is_peer_address
 from electrumx.server.daemon import DaemonError
 from electrumx.server.peers import PeerManager
 from electrumx.server.watchtower import (PROTOCOL_VERSION as WATCHTOWER_VERSION,
@@ -1699,6 +1699,15 @@ class ElectrumX(SessionBase):
     def _swap_client(self):
         return str(self.remote_address().host)
 
+    def _swap_from_peer(self):
+        '''True if this connection comes from a recently good peer server.
+        (self.is_peer can't be used: any client can call server.add_peer.)'''
+        try:
+            peers = self.peer_mgr._get_recent_good_peers()
+        except Exception:
+            return False
+        return is_peer_address(self._swap_client(), [peer.ip_addr for peer in peers])
+
     def _swap_mars_height(self):
         '''The Marscoin tip, for checking swap timelocks.'''
         return self.db.db_height
@@ -1722,26 +1731,29 @@ class ElectrumX(SessionBase):
     async def atomicswap_post_offer(self, offer, _gossip=True):
         """Post a new swap offer to the relay.
 
-        If _gossip is True (default), the offer is also pushed to
-        peer servers. Peers call with _gossip=False to prevent
-        infinite propagation loops; those relayed copies never
-        overwrite an existing offer.
+        New offers are pushed to peer servers. Peers relay with
+        _gossip=False to prevent propagation loops; those relayed copies
+        never overwrite an existing offer and belong to nobody. Only a
+        connection from a known peer server's address may do that: from
+        anyone else _gossip is ignored and the offer is theirs.
 
         Every field is checked (see atomicswap.validate_offer); only the
         checked copy is stored and gossiped.
         """
+        from_peer = _gossip is False and self._swap_from_peer()
         relay = self._swap_relay()
         try:
-            is_new = relay.post_offer(offer, self._swap_client(), from_peer=not _gossip,
+            is_new = relay.post_offer(offer, self._swap_client(), from_peer=from_peer,
                                       mars_height=self._swap_mars_height())
         except SwapRelayError as e:
             raise RPCError(BAD_REQUEST, str(e))
         offer_id = offer['offer_id']
+        gossip = is_new and not from_peer
         self.logger.info(f'Atomic swap offer posted: {offer_id[:8]} '
-                         f'(gossip={_gossip and is_new})')
+                         f'(from peer={from_peer}, gossip={gossip})')
 
         # Gossip to peers (fire and forget)
-        if _gossip and is_new and offer_id in relay.offers:
+        if gossip and offer_id in relay.offers:
             asyncio.create_task(self._gossip_offer_to_peers(relay.offers[offer_id]))
         return True
 

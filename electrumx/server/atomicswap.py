@@ -9,7 +9,9 @@ Abuse controls (no wallet changes needed):
 
 * An offer belongs to the client that posted it. Only that client can
   replace or cancel it. Copies relayed from peer servers never overwrite
-  an existing offer and can't be claimed by a client.
+  an existing offer and can't be claimed by a client. Only a connection
+  from a known peer server's address counts as a peer; any other client
+  asking not to be gossiped is treated as an ordinary poster.
 * First accept wins. A second taker gets "offer already taken".
 * Each client may have one open acceptance (on a live offer) at a time
   and a few per day.
@@ -284,6 +286,24 @@ def validate_acceptance(acceptance):
     if 'timestamp' in acceptance:
         clean['timestamp'] = _number(acceptance['timestamp'], 'timestamp', 0, MAX_UINT32)
     return clean
+
+
+def _normal_ip(host):
+    try:
+        addr = ip_address(str(host))
+    except ValueError:
+        return None
+    if isinstance(addr, IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr
+
+
+def is_peer_address(host, peer_ips):
+    '''True if host is the address of one of the peer servers.'''
+    addr = _normal_ip(host)
+    if addr is None:
+        return False
+    return any(ip and _normal_ip(ip) == addr for ip in peer_ips)
 
 
 class SwapRelay:
