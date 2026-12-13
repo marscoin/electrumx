@@ -257,6 +257,7 @@ class DeserializerSegWit(Deserializer):
 
     def _read_tx_parts(self):
         '''Return a (deserialized TX, tx_hash, vsize) tuple.'''
+        tx_start = self.cursor
         start = self.cursor
         marker = self.binary[self.cursor + 4]
         if marker:
@@ -268,8 +269,9 @@ class DeserializerSegWit(Deserializer):
                 self._read_outputs(),   # outputs
                 self._read_le_uint32()  # locktime
             )
-            tx_hash = self.TX_HASH_FN(self.binary[start:self.cursor])
-            return tx, tx_hash, self.binary_length
+            tx_bytes = self.binary[tx_start:self.cursor]
+            tx_hash = self.TX_HASH_FN(tx_bytes)
+            return tx, tx_hash, len(tx_bytes)
 
         # Ugh, this is tasty.
         version = self._read_le_int32()
@@ -283,13 +285,15 @@ class DeserializerSegWit(Deserializer):
         outputs = self._read_outputs()
         orig_ser += self.binary[start:self.cursor]
 
-        base_size = self.cursor - start
         witness = self._read_witness(len(inputs))
 
         start = self.cursor
         locktime = self._read_le_uint32()
         orig_ser += self.binary[start:self.cursor]
-        vsize = (3 * base_size + self.binary_length) // 4
+        # Exact BIP-141 virtual size: ceil((3 * base_size + total_size) / 4)
+        base_size = len(orig_ser)
+        total_size = self.cursor - tx_start
+        vsize = (3 * base_size + total_size + 3) // 4
 
         return TxSegWit(version, marker, flag, inputs, outputs, witness,
                         locktime), self.TX_HASH_FN(orig_ser), vsize
