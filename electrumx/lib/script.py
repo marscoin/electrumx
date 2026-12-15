@@ -82,6 +82,26 @@ def is_unspendable_genesis(script):
     return script[:2] == b'\x00\x6a'
 
 
+# Marscoin Emergency Rescue MRC v1 commitment output constants
+# Wire format: OP_RETURN OP_PUSHDATA1 0x64 "MRC\x01" <32B AID> <32B SDP> <32B R>
+MRC_V1_MAGIC = b'MRC\x01'
+MRC_V1_PAYLOAD_LEN = 100
+MRC_V1_SCRIPT_LEN = 103
+
+
+def is_mrc_v1_script(script):
+    '''Return True iff script is a canonical 103-byte Marscoin MRC v1
+    OP_RETURN commitment output.'''
+    return (
+        isinstance(script, (bytes, bytearray))
+        and len(script) == MRC_V1_SCRIPT_LEN
+        and script[0] == OpCodes.OP_RETURN
+        and script[1] == OpCodes.OP_PUSHDATA1
+        and script[2] == MRC_V1_PAYLOAD_LEN
+        and script[3:7] == MRC_V1_MAGIC
+    )
+
+
 def _match_ops(ops, pattern):
     if len(ops) != len(pattern):
         return False
@@ -126,6 +146,13 @@ class ScriptPubKey:
     def P2WSH_script(cls, sha256_hash):
         '''OP_0 <32-byte-hash> — Pay to Witness Script Hash.'''
         return bytes([0x00, 0x20]) + sha256_hash
+
+    @classmethod
+    def P2WPQH_script(cls, pq_hash):
+        '''OP_2 <32-byte-hash> — Pay to Witness Post-Quantum Hash (P2WPQH).'''
+        if len(pq_hash) != 32:
+            raise ScriptError(f'P2WPQH witness program must be 32 bytes, got {len(pq_hash)}')
+        return bytes([OpCodes.OP_2, 0x20]) + pq_hash
 
 
 class Script:

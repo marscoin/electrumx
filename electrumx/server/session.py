@@ -2037,3 +2037,52 @@ class AuxPoWElectrumX(ElectrumX):
             height += 1
 
         return headers.hex()
+
+
+_HEX_CHARS = frozenset('0123456789abcdefABCDEF')
+
+
+def assert_aid_hex(value):
+    '''Validate a 32-byte Emergency Rescue AID encoded as 64 hex chars.'''
+    if (isinstance(value, str) and len(value) == 64
+            and all(ch in _HEX_CHARS for ch in value)):
+        return value.lower()
+    raise RPCError(BAD_REQUEST, f'{value!r} should be a 64-character hex AID')
+
+
+class MarscoinAuxPoWElectrumX(AuxPoWElectrumX):
+    '''Session class for Marscoin v29+ (P2WPQH + Emergency Rescue RPCs).'''
+
+    def set_request_handlers(self, ptuple):
+        super().set_request_handlers(ptuple)
+        self.request_handlers.update({
+            'blockchain.deployment.info': self.deployment_info,
+            'blockchain.rescue.get_commitment': self.rescue_get_commitment,
+        })
+
+    async def deployment_info(self):
+        '''Return soft-fork / PQ / rescue deployment info cached per tip.'''
+        self.bump_cost(0.25)
+        tip = self.session_mgr.bp.tip
+        cache = getattr(self.session_mgr, '_deployment_info_cache', None)
+        if cache is not None and cache[0] == tip and tip is not None:
+            return cache[1]
+        lock = getattr(self.session_mgr, '_deployment_info_lock', None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.session_mgr._deployment_info_lock = lock
+        async with lock:
+            cache = getattr(self.session_mgr, '_deployment_info_cache', None)
+            if cache is not None and cache[0] == tip and tip is not None:
+                return cache[1]
+            self.bump_cost(1.0)
+            info = await self.daemon_request('getdeploymentinfo')
+            if tip is not None:
+                self.session_mgr._deployment_info_cache = (tip, info)
+            return info
+
+    async def rescue_get_commitment(self, aid):
+        '''Return Emergency Rescue commitment index state for a 32-byte AID.'''
+        aid_hex = assert_aid_hex(aid)
+        self.bump_cost(1.0)
+        return await self.daemon_request('getrescuecommitment', aid_hex)

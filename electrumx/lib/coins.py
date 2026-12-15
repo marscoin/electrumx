@@ -49,7 +49,8 @@ import electrumx.lib.tx_axe as lib_tx_axe
 import electrumx.server.block_processor as block_proc
 import electrumx.server.daemon as daemon
 from electrumx.server.session import (ElectrumX, DashElectrumX,
-                                      SmartCashElectrumX, AuxPoWElectrumX)
+                                      SmartCashElectrumX, AuxPoWElectrumX,
+                                      MarscoinAuxPoWElectrumX)
 
 
 @dataclass
@@ -210,6 +211,8 @@ class Coin:
                     return ScriptPubKey.P2WPKH_script(witprog_bytes)
                 elif witver == 0 and len(witprog_bytes) == 32:
                     return ScriptPubKey.P2WSH_script(witprog_bytes)
+                elif witver == 2 and len(witprog_bytes) == 32:
+                    return ScriptPubKey.P2WPQH_script(witprog_bytes)
                 elif witver >= 1:
                     # Taproot / future witness versions
                     return bytes([0x50 + witver, len(witprog_bytes)]) + witprog_bytes
@@ -1038,21 +1041,96 @@ class Marscoin(AuxPowMixin, Coin):
     SEGWIT_HRP = "mars"
     XPUB_VERBYTES = bytes.fromhex("0488b21e")
     XPRV_VERBYTES = bytes.fromhex("0488ade4")
-    P2PKH_VERBYTE = bytes.fromhex("30")
-    P2SH_VERBYTES = (bytes.fromhex("32"), bytes.fromhex("05"))
-    WIF_BYTE = bytes.fromhex("b0")
+    P2PKH_VERBYTE = bytes.fromhex("32")
+    P2SH_VERBYTES = (bytes.fromhex("05"),)
+    WIF_BYTE = bytes.fromhex("b2")
     GENESIS_HASH = ('06e005f86644f15d2e4c62b59a038c79'
                     '8a3b0816ba58dcc8c91e02ce5a685299')
     DESERIALIZER = lib_tx.DeserializerAuxPowSegWit
-    TX_COUNT = 1670815 
-    TX_COUNT_HEIGHT = 1458525 
-    TX_PER_BLOCK = 2 
-    RPC_PORT = 9981 
+    DAEMON = daemon.MarscoinDaemon
+    SESSIONCLS = MarscoinAuxPoWElectrumX
+    TX_COUNT = 3969503
+    TX_COUNT_HEIGHT = 3620956
+    TX_PER_BLOCK = 2
+    RPC_PORT = 9981
     REORG_LIMIT = 800
     PEERS = [
         '107.170.70.121 s t',
         '159.89.186.177 s t',
     ]
+
+    @classmethod
+    def pay_to_address_script(cls, address):
+        '''Enforce Marscoin P2WPQH strictness: witness v2 must be 32 bytes.'''
+        hrp = cls.SEGWIT_HRP
+        if hrp and address.lower().startswith(hrp + '1'):
+            from .segwit_addr import decode_segwit_address
+            witver, witprog = decode_segwit_address(hrp, address)
+            if witprog is not None and witver == 2 and len(witprog) != 32:
+                raise CoinError(
+                    f'invalid P2WPQH address (witness v2 requires 32-byte program): {address}'
+                )
+        return super().pay_to_address_script(address)
+
+
+class MarscoinMarsqnet(Marscoin):
+    SHORTNAME = "tMARS"
+    NET = "marsqnet"
+    SEGWIT_HRP = "mqt"
+    XPUB_VERBYTES = bytes.fromhex("043587cf")
+    XPRV_VERBYTES = bytes.fromhex("04358394")
+    P2PKH_VERBYTE = bytes.fromhex("6f")
+    P2SH_VERBYTES = (bytes.fromhex("c4"),)
+    WIF_BYTE = bytes.fromhex("ef")
+    GENESIS_HASH = ('61174bcc4b3b9face187ef053b97aad2'
+                    '6a07ab227a6647cc6ef38f21d0249a08')
+    TX_COUNT = 1000
+    TX_COUNT_HEIGHT = 1000
+    TX_PER_BLOCK = 2
+    RPC_PORT = 29347
+    REORG_LIMIT = 4000
+    PEER_DEFAULT_PORTS = {'t': '51001', 's': '51002'}
+    PEERS = []
+
+
+class MarscoinTestnet(Marscoin):
+    SHORTNAME = "tMARS"
+    NET = "testnet"
+    SEGWIT_HRP = "tmars"
+    XPUB_VERBYTES = bytes.fromhex("043587cf")
+    XPRV_VERBYTES = bytes.fromhex("04358394")
+    P2PKH_VERBYTE = bytes.fromhex("6f")
+    P2SH_VERBYTES = (bytes.fromhex("c4"),)
+    WIF_BYTE = bytes.fromhex("ef")
+    GENESIS_HASH = ('395427a340a27e01cf481c7001f6c1d1'
+                    'fdb3b3a1a0dfdb27ff14066444627e42')
+    TX_COUNT = 1000
+    TX_COUNT_HEIGHT = 1000
+    TX_PER_BLOCK = 2
+    RPC_PORT = 18332
+    REORG_LIMIT = 4000
+    PEER_DEFAULT_PORTS = {'t': '51001', 's': '51002'}
+    PEERS = []
+
+
+class MarscoinRegtest(Marscoin):
+    SHORTNAME = "rMARS"
+    NET = "regtest"
+    SEGWIT_HRP = "bcrt"
+    XPUB_VERBYTES = bytes.fromhex("043587cf")
+    XPRV_VERBYTES = bytes.fromhex("04358394")
+    P2PKH_VERBYTE = bytes.fromhex("6f")
+    P2SH_VERBYTES = (bytes.fromhex("c4"),)
+    WIF_BYTE = bytes.fromhex("ef")
+    GENESIS_HASH = ('6b876256fe9e596a3a5f99ded7f20b4f'
+                    'eae145477600e337482e0396f6a5ab76')
+    TX_COUNT = 1
+    TX_COUNT_HEIGHT = 1
+    TX_PER_BLOCK = 1
+    RPC_PORT = 18443
+    REORG_LIMIT = 1000
+    PEER_DEFAULT_PORTS = {'t': '51001', 's': '51002'}
+    PEERS = []
 
 class LitecoinTestnet(Litecoin):
     SHORTNAME = "XLT"

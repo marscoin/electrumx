@@ -19,6 +19,7 @@ import aiohttp
 from aiorpcx import JSONRPC
 
 from electrumx.lib.hash import hash_to_hex_str, hex_str_to_hash
+from electrumx.lib.script import is_mrc_v1_script, is_unspendable_legacy
 from electrumx.lib.tx import DeserializerDecred
 from electrumx.lib.util import (class_logger, hex_to_bytes, json_deserialize,
                                 json_serialize, pack_varint,
@@ -345,6 +346,81 @@ class DashDaemon(Daemon):
     async def protx(self, params):
         '''Set of commands to execute ProTx related actions.'''
         return await self._send_single('protx', params)
+
+
+# Upper safety cap on total MRC v1 OP_RETURN burn allowed via ElectrumX relay
+# (10 MARS = 1_000_000_000 satoshis; matches Core postrescuecommitment cap).
+MAX_MRC_BURN_SATS = 10 * 100_000_000
+DEFAULT_MAX_RAW_TX_FEERATE = 0.10
+
+
+def mrc_v1_burn_amount_sats(raw_tx, deserializer_cls):
+    '''Inspect a hex-encoded raw transaction for canonical MRC v1 commitment
+    burns.
+
+    Returns the exact total satoshi burn across canonical 103-byte MRC v1
+    outputs iff:
+      1. raw_tx parses cleanly with no trailing bytes,
+      2. at least one canonical MRC v1 output has value > 0,
+      3. no non-MRC unspendable (OP_RETURN) output has value > 0, and
+      4. total MRC burn is within MAX_MRC_BURN_SATS (10 MARS).
+
+    Otherwise returns None so callers keep Core's default maxburnamount=0.
+    '''
+    if not isinstance(raw_tx, str) or not raw_tx:
+        return None
+    try:
+        raw_bytes = bytes.fromhex(raw_tx)
+        deser = deserializer_cls(raw_bytes)
+        tx = deser.read_tx()
+    except Exception:
+        return None
+    if deser.cursor != len(raw_bytes):
+        return None
+
+    mrc_burn_sats = 0
+    mrc_count = 0
+    for txout in tx.outputs:
+        if txout.value < 0:
+            return None
+        if txout.value > 0 and is_unspendable_legacy(txout.pk_script):
+            if is_mrc_v1_script(txout.pk_script):
+                mrc_burn_sats += txout.value
+                mrc_count += 1
+            else:
+                return None
+
+    if mrc_count > 0 and 0 < mrc_burn_sats <= MAX_MRC_BURN_SATS:
+        return mrc_burn_sats
+    return None
+
+
+def _format_coin_amount(sats):
+    whole, frac = divmod(sats, 100_000_000)
+    return f'{whole}.{frac:08d}'
+
+
+class MarscoinDaemon(Daemon):
+    '''Daemon subclass for Marscoin Core v29+ (P2WPQH + Emergency Rescue).'''
+
+    async def broadcast_transaction(self, raw_tx):
+        '''Broadcast a transaction, raising sendrawtransaction's maxburnamount
+        strictly to the exact burn of canonical MRC v1 rescue commitments.'''
+        burn_sats = mrc_v1_burn_amount_sats(raw_tx, self.coin.DESERIALIZER)
+        if burn_sats is not None:
+            return await self._send_single(
+                'sendrawtransaction',
+                (raw_tx, DEFAULT_MAX_RAW_TX_FEERATE, _format_coin_amount(burn_sats)),
+            )
+        return await super().broadcast_transaction(raw_tx)
+
+    async def getrescuecommitment(self, aid_hex):
+        '''Query Emergency Rescue commitment status for a 32-byte AID.'''
+        return await self._send_single('getrescuecommitment', (aid_hex,))
+
+    async def getdeploymentinfo(self):
+        '''Query soft-fork / PQ / rescue deployment activation heights.'''
+        return await self._send_single('getdeploymentinfo')
 
 
 class FakeEstimateFeeDaemon(Daemon):
